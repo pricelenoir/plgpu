@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.28)
+project(plgpu_consumer LANGUAGES CXX)
+add_subdirectory(../.. plgpu)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE plgpu)
+if(TARGET toolchain_probe)
+  message(FATAL_ERROR "add_subdirectory(plgpu) also added plgpu's own tests")
+endif()

@@ -1,0 +1,11 @@
+build/
+.cache/
+compile_commands.json
+.DS_Store
+third_party/
+
+# Local working notes
+/docs/
+/notebook/
+/CLAUDE.md
+/.claude/
