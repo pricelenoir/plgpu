@@ -8,6 +8,7 @@
 #pragma once
 
 #include "gemv.hpp"
+#include "precision.hpp"
 #include "silu_mul.hpp"
 
 #include <plgpu/plgpu.hpp>
@@ -47,21 +48,25 @@ constexpr void bias_silu(plgpu::ctx& t, const BiasSiluArgs& p) {
     t.store(p.y, i, silu(v));
 }
 
-struct GemmQ4Args {
-    plgpu::out<float> y;        // [m, n]
-    plgpu::in<float> x;         // [m, k]
-    plgpu::in<std::uint8_t> w;  // W [n, k] in q4 nibbles
-    plgpu::in<float> scales;    // [n * k / 32]
-    plgpu::in<float> bias;      // [n]
+// X in precision P: f16 makes both dot operands half (W's block is rounded to half as it's staged), with float
+// accumulation, like gemm_wt<..., f16>.
+template <Precision P = Precision::f32>
+struct GemmQ4ArgsT {
+    plgpu::out<float> y;          // [m, n]
+    plgpu::in<precision_t<P>> x;  // [m, k]
+    plgpu::in<std::uint8_t> w;    // W [n, k] in q4 nibbles
+    plgpu::in<float> scales;      // [n * k / 32]
+    plgpu::in<float> bias;        // [n]
     plgpu::uniform<int> n;
     plgpu::uniform<int> k;
 };
+using GemmQ4Args = GemmQ4ArgsT<>;
 
 // The fused kernel. One program per BM x BN block of Y (grid: n / BN x m / BM). Each step stages X's block and W's
 // block, dequantized as it's copied (8 weights per step), in the transposed order load_block_transposed would use, so
 // consecutive threads read consecutive bytes.
-template <int BM, int BN, int BK, int Threads>
-constexpr void gemm_q4_bias_silu(plgpu::program<Threads>& t, const GemmQ4Args& p) {
+template <int BM, int BN, int BK, int Threads, Precision P = Precision::f32>
+constexpr void gemm_q4_bias_silu(plgpu::program<Threads>& t, const GemmQ4ArgsT<P>& p) {
     t.require(p.k % BK == 0, "k is a multiple of BK");
     t.require(p.n % BN == 0, "n is a multiple of BN");
     auto m0 = t.program_id(1) * BM, n0 = t.program_id(0) * BN;
@@ -72,8 +77,8 @@ constexpr void gemm_q4_bias_silu(plgpu::program<Threads>& t, const GemmQ4Args& p
             auto idx = (n0 + i) * p.k + k0 + j;
             auto scale = t.load(p.scales, idx / kQuantBlock);
             auto at = idx / 2;
-            auto lo = [&](auto byte) { return (plgpu::cast<float>(byte & 15) - 8.0f) * scale; };
-            auto hi = [&](auto byte) { return (plgpu::cast<float>(byte >> 4) - 8.0f) * scale; };
+            auto lo = [&](auto byte) { return to_precision<P>((plgpu::cast<float>(byte & 15) - 8.0f) * scale); };
+            auto hi = [&](auto byte) { return to_precision<P>((plgpu::cast<float>(byte >> 4) - 8.0f) * scale); };
             auto b0 = t.load(p.w, at), b1 = t.load(p.w, at + 1), b2 = t.load(p.w, at + 2), b3 = t.load(p.w, at + 3);
             return std::array{lo(b0), hi(b0), lo(b1), hi(b1), lo(b2), hi(b2), lo(b3), hi(b3)};
         });

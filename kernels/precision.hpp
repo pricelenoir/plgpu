@@ -1,5 +1,5 @@
 // The element type of a buffer a kernel can take in either precision: float, or half (WGSL rejects half). An enum, not
-// a type parameter, so kernel names spell it (gemm_wt_..._f16): readable_name can't spell a type argument.
+// a type parameter, so kernel names spell it (gemm_wt_..._f16): readable_name spells every type argument as `x`.
 #pragma once
 
 #include <plgpu/plgpu.hpp>

@@ -3,7 +3,8 @@
 // Shapes: 64x160x96 with 32x32x32 blocks (n*k = 15360 isn't a multiple of dequant_q4's 2048: a masked tail), and
 // 128x512x256 with 64x64x16 blocks.
 // The fused gemm_q4_bias_silu against the same reference, on Metal, OpenCL, the CUDA emulator and (when built with it)
-// WebGPU.
+// WebGPU; with half activations (both dot operands half) on Metal, OpenCL and the CUDA emulator, against a reference
+// from the same half-rounded values.
 #include "gemv_harness.hpp"
 #include "gpu_test.hpp"
 #include "row_kernels_harness.hpp"
@@ -87,18 +88,36 @@ bool check(const mr::Device& dev, int m, int kk, int n) {
     return ok && pass;
 }
 
-// The fused kernel on device `dev` (Metal or WebGPU), compared with the double reference from the CPU dequantization.
-template <template <auto> class KernelT, class Device, int BM, int BN, int BK, int T>
+// v rounded to half and back, as a half dot operand holds it.
+std::vector<float> rounded_to_half(std::vector<float> v) {
+    for (float& x : v) x = plgpu::half::from_float(x).to_float();
+    return v;
+}
+
+// The fused kernel on device `dev`, compared with the double reference from the CPU dequantization. With P = f16, x is
+// uploaded as half and the reference uses x and w rounded to half, so only the float accumulation's order differs.
+template <template <auto> class KernelT, class Device, int BM, int BN, int BK, int T,
+          k::Precision P = k::Precision::f32>
 bool check_fused(const Device& dev, const char* backend, int m, int kk, int n) {
-    auto fused = dev.template load<k::gemm_q4_bias_silu<BM, BN, BK, T>>();
+    constexpr bool kHalf = P == k::Precision::f16;
+    auto fused = dev.template load<k::gemm_q4_bias_silu<BM, BN, BK, T, P>>();
     if (!fused) {
         std::println("FAIL {} load: {}", backend, fused.error());
         return false;
     }
     const auto h = quantize<k::Format::q4>(n, kk, unsigned(m + n + kk));
-    const std::vector<float> wv = dequantize(h, std::size_t(n) * kk);
-    const auto xv = random_floats(std::size_t(m) * kk, -1.0f, 1.0f, 7), biasv = random_floats(n, -0.5f, 0.5f, 8);
-    auto x = uploaded(dev, xv), bias = uploaded(dev, biasv), w = uploaded(dev, h.w), scales = uploaded(dev, h.scales);
+    std::vector<float> wv = dequantize(h, std::size_t(n) * kk);
+    auto xv = random_floats(std::size_t(m) * kk, -1.0f, 1.0f, 7);
+    const auto biasv = random_floats(n, -0.5f, 0.5f, 8);
+    std::vector<k::precision_t<P>> xp(xv.size());
+    if constexpr (kHalf) {
+        xv = rounded_to_half(std::move(xv));
+        wv = rounded_to_half(std::move(wv));
+        for (std::size_t i = 0; i < xv.size(); ++i) xp[i] = plgpu::half::from_float(xv[i]);
+    } else {
+        xp = xv;
+    }
+    auto x = uploaded(dev, xp), bias = uploaded(dev, biasv), w = uploaded(dev, h.w), scales = uploaded(dev, h.scales);
     auto y = dev.template buffer<float>(std::size_t(m) * n);
     const auto r = dev.dispatch(*fused, {.y = y, .x = x, .w = w, .scales = scales, .bias = bias, .n = n, .k = kk},
                                 typename Device::Groups{.x = std::size_t(n / BN), .y = std::size_t(m / BM)});
@@ -108,8 +127,8 @@ bool check_fused(const Device& dev, const char* backend, int m, int kk, int n) {
     }
     const double err = max_scaled_error(dev.download(y), reference(xv, wv, biasv, m, kk, n));
     const bool pass = err <= 1e-5;
-    std::println("{} {} fused q4 gemm + bias + silu {}x{}x{} ({}x{}x{}x{}): scaled err {:.2e}", pass ? "ok  " : "FAIL",
-                 backend, m, kk, n, BM, BN, BK, T, err);
+    std::println("{} {} fused q4 gemm + bias + silu {}x{}x{} ({}x{}x{}x{}{}): scaled err {:.2e}",
+                 pass ? "ok  " : "FAIL", backend, m, kk, n, BM, BN, BK, T, kHalf ? ", half" : "", err);
     return pass;
 }
 
@@ -121,10 +140,12 @@ int main() {
     ok &= check<64, 64, 16, 256>(dev, 128, 512, 256);
     ok &= check_fused<mr::Kernel, mr::Device, 32, 32, 32, 128>(dev, "Metal", 64, 160, 96);
     ok &= check_fused<mr::Kernel, mr::Device, 64, 64, 32, 256>(dev, "Metal", 128, 512, 256);
+    ok &= check_fused<mr::Kernel, mr::Device, 64, 64, 32, 256, k::Precision::f16>(dev, "Metal", 128, 512, 256);
     namespace cr = plgpu::opencl_runtime;
     const auto cd = unwrap(cr::Device::create(), "OpenCL device");
     ok &= check_fused<cr::Kernel, cr::Device, 32, 32, 32, 128>(cd, "OpenCL", 64, 160, 96);
     ok &= check_fused<cr::Kernel, cr::Device, 64, 64, 32, 256>(cd, "OpenCL", 128, 512, 256);
+    ok &= check_fused<cr::Kernel, cr::Device, 32, 32, 32, 128, k::Precision::f16>(cd, "OpenCL", 64, 160, 96);
 #ifdef PLGPU_TEST_WEBGPU
     namespace wr = plgpu::webgpu_runtime;
     const auto wd = unwrap(wr::Device::create(), "WebGPU device");
@@ -136,6 +157,7 @@ int main() {
     const auto ed = unwrap(ce::Device::create(), "CUDA emulator");
     ok &= check_fused<ce::Kernel, ce::Device, 32, 32, 32, 128>(ed, "CUDA (emulator)", 64, 160, 96);
     ok &= check_fused<ce::Kernel, ce::Device, 64, 64, 32, 256>(ed, "CUDA (emulator)", 128, 512, 256);
+    ok &= check_fused<ce::Kernel, ce::Device, 32, 32, 32, 128, k::Precision::f16>(ed, "CUDA (emulator)", 64, 160, 96);
 #endif
     return finish(ok);
 }

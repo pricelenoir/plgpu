@@ -46,10 +46,27 @@ bool check(std::string_view kernel, std::string_view actual, std::string_view ex
     return false;
 }
 
+// An argument struct templated on a type: its name in the signature spells type arguments as `x`.
+template <class T>
+struct TypedArgs {
+    plgpu::in<T> x;
+    plgpu::out<T> y;
+};
+constexpr void copy_typed(plgpu::ctx& t, const TypedArgs<float>& p) {
+    const auto i = t.global_id();
+    t.store(p.y, i, t.load(p.x, i));
+}
+
 }  // namespace
 
 int main() {
     bool ok = true;
+    {
+        const std::string_view msl = plgpu::compile<plgpu::metal, copy_typed>();
+        const bool named = msl.find("copy_typed(plgpu::ctx&, const TypedArgs_x&)") != std::string_view::npos;
+        std::println("{} type-templated argument struct", named ? "ok  " : "FAIL");
+        ok &= named;
+    }
     ok &= check("silu_mul", plgpu::compile<plgpu::metal, plgpu_kernels::silu_mul>());
     ok &= check("scale_by", plgpu::compile<plgpu::metal, plgpu_kernels::scale_by>());
     ok &= check("rms_norm", plgpu::compile<plgpu::metal, plgpu_kernels::rms_norm>());
