@@ -2,12 +2,12 @@
 // the decode path's KV caches and token buffer so generation continues with encode_token.
 //
 // A prompt of P tokens runs as T = round_up(P, 64) rows; rows P..T-1 repeat the last token. Per layer:
-//   dequant_weights x4: the layer's quantized matrices into f32 or half scratch (half on Metal;
+//   dequant_weights x4: the layer's quantized matrices into f32 or half scratch (half except on WebGPU;
 //                      dequantizing while a GEMM stages its blocks is slower)
 //   xn = rms_norm(x)                       (weight of ones: the norm weight is folded into Wqkv)
 //   qkv = xn · Wqkvᵀ                       qkv_normed = qk_norm(qkv)
 //   q = rope(q); k = rope(k), row-major and into the transposed K cache; v into the transposed V cache
-//   attn = flash_attention(q, k, v)        h = x + attn · Woᵀ   (half q, k, v on Metal)
+//   attn = flash_attention(q, k, v)        h = x + attn · Woᵀ   (half q, k, v except on WebGPU)
 //   hn = rms_norm(h)                       act = swiglu(hn · Wguᵀ)  (gate/up rows interleaved)
 //   y = h + act · Wdownᵀ
 // Then the last prompt row goes through the decode path's lm_head and argmax into tokens[P].

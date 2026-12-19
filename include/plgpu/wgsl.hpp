@@ -177,9 +177,9 @@ constexpr bool is_reserved_cu(std::string_view name) {
         "extern", "float", "for", "friend", "goto", "if", "inline", "int", "long", "namespace", "new", "operator",
         "private", "protected", "public", "register", "return", "short", "signed", "sizeof", "static", "struct",
         "switch", "template", "this", "throw", "try", "typedef", "typename", "union", "unsigned", "using", "virtual",
-        "void", "volatile", "while", "threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize", "float4", "uint3",
-        "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf", "atomicAdd", "as_float", "as_int",
-        "as_uint", "dot", "__syncthreads", "__shfl_xor_sync"});
+        "void", "volatile", "while", "threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize", "float4", "uint2",
+        "uint3", "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf",
+        "atomicAdd", "as_float", "as_int", "as_uint", "dot", "__syncthreads", "__shfl_xor_sync"});
     // clang-format on
 }
 
