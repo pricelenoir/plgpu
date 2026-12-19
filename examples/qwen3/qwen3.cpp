@@ -1,8 +1,9 @@
 // Generate text with Qwen3-0.6B on plgpu's kernels.
 //
-//   qwen3 <model dir> "prompt" [--format q4|q8|bf16] [--backend metal|webgpu|opencl] [--tokens N] [--depth D] [--raw]
-//         [--ids] [--no-prefill] [--warmup]
+//   qwen3 <model dir> "prompt" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
+//         [--raw] [--ids] [--no-prefill] [--warmup]
 //
+// The backends are the ones this build has; the default is the first of them.
 // The default format is q8: q4 is faster and takes half the memory, but gets more answers wrong.
 //
 // <model dir> holds Hugging Face's Qwen/Qwen3-0.6B files: model.safetensors and tokenizer.json. The prompt is wrapped
@@ -10,11 +11,20 @@
 // tokens (default 200). Each token runs on the GPU: embedding, 28 layers, lm_head and argmax, with up to D (default 4)
 // tokens in flight. The prompt runs as one prefill submission (GEMMs and flash attention), which also samples the first
 // token; --no-prefill runs it through the decode step one token at a time instead. --ids prints the prompt's and the
-// output's token ids (to compare with tools/qwen3_reference.py). --warmup runs the prompt once untimed first, as
-// llama-bench and mlx_lm.benchmark do; without it, the prompt's time is a cold process's first GPU work.
+// output's token ids (to compare with tools/qwen3_reference.py). --warmup runs the prompt a few times untimed
+// first, until the GPU's clocks are up; without it, the prompt's time is a cold process's first GPU work.
+#ifdef PLGPU_HAVE_METAL
 #include <plgpu/metal_runtime.hpp>
+#endif
+#ifdef PLGPU_HAVE_WEBGPU
 #include <plgpu/webgpu_runtime.hpp>
+#endif
+#ifdef PLGPU_HAVE_OPENCL
 #include <plgpu/opencl_runtime.hpp>
+#endif
+#ifdef PLGPU_HAVE_CUDA
+#include <plgpu/cuda_runtime.hpp>
+#endif
 
 #include "../../kernels/prefill_block.hpp"
 #include "model.hpp"
@@ -37,7 +47,7 @@ using S = qwen3::Shape;
 using Clock = std::chrono::steady_clock;
 
 struct Options {
-    std::string dir, prompt, format = "q8", backend = "metal";
+    std::string dir, prompt, format = "q8", backend;
     int tokens = 200, depth = 4;
     bool raw = false, ids = false, prefill = true, warmup = false;
 };
@@ -55,7 +65,7 @@ double weight_bytes_per_token() {
     return params * k::kBytesPerWeight<F>;
 }
 
-template <k::Format F, template <auto> class KernelT, class Device>
+template <k::Format F, template <auto> class KernelT, k::PrefillConfig kP, class Device>
 int generate(const Device& dev, const Options& o, const qwen3::Tokenizer& tok, const std::vector<int>& prompt) {
     const int p = int(prompt.size());
     if (p == 0 || p >= k::kDecodeMaxLen) {
@@ -65,10 +75,6 @@ int generate(const Device& dev, const Options& o, const qwen3::Tokenizer& tok, c
     }
     const int max_tokens = p + std::min(o.tokens, k::kDecodeMaxLen - p);
     auto t0 = Clock::now();
-    // Half weight scratch and KV caches on Metal and OpenCL; WGSL has no half.
-    constexpr auto kP = std::same_as<Device, plgpu::metal_runtime::Device>    ? k::kMetalPrefill
-                        : std::same_as<Device, plgpu::opencl_runtime::Device> ? k::kOpenClPrefill
-                                                                              : k::kWebGpuPrefill;
     auto kernels = k::load_token_kernels<KernelT, F, S, kP.kv_cache>(dev);
     if (!kernels) {
         std::println(stderr, "kernel load failed: {}", kernels.error());
@@ -123,7 +129,9 @@ int generate(const Device& dev, const Options& o, const qwen3::Tokenizer& tok, c
         }
         return ok(in_flight.wait_all());
     };
-    if (o.warmup && !run_prompt()) return 1;
+    for (int i = 0; o.warmup && i < 5; ++i) {
+        if (!run_prompt()) return 1;
+    }
     t0 = Clock::now();
     if (!run_prompt()) return 1;
     const double prompt_s = seconds_since(t0);
@@ -160,28 +168,27 @@ int generate(const Device& dev, const Options& o, const qwen3::Tokenizer& tok, c
     }
     std::println("");
     std::fflush(stdout);  // the text before the stats on stderr
-    const double sol_ms = weight_bytes_per_token<F>() / 200e9 * 1e3;
     // Decode steps run: not the prefill's token, but also the steps a chunk ran past the end marker.
     const int steps = t - first_step;
     const std::string speed =
         steps == 0 ? "no decode steps"
-                   : std::format("{:.1f} tokens/s ({:.2f} ms/token; weights alone at 200 GB/s: {:.2f} ms/token)",
-                                 steps / gen_s, gen_s / steps * 1e3, sol_ms);
+                   : std::format("{:.1f} tokens/s ({:.2f} ms/token, {:.0f} MB of weights read per token)",
+                                 steps / gen_s, gen_s / steps * 1e3, weight_bytes_per_token<F>() / 1e6);
     std::println(stderr, "prompt: {} tokens, {:.1f} tokens/s | generated: {} tokens, {}", p,
                  (o.prefill ? p : p - 1) / prompt_s, out.size(), speed);
     return 0;
 }
 
-template <template <auto> class KernelT, class Device>
+template <template <auto> class KernelT, k::PrefillConfig C, class Device>
 int generate_any(const std::expected<Device, std::string>& dev, const Options& o, const qwen3::Tokenizer& tok,
                  const std::vector<int>& prompt) {
     if (!dev) {
         std::println(stderr, "{}", dev.error());
         return 1;
     }
-    if (o.format == "q4") return generate<k::Format::q4, KernelT>(*dev, o, tok, prompt);
-    if (o.format == "q8") return generate<k::Format::q8, KernelT>(*dev, o, tok, prompt);
-    if (o.format == "bf16") return generate<k::Format::bf16, KernelT>(*dev, o, tok, prompt);
+    if (o.format == "q4") return generate<k::Format::q4, KernelT, C>(*dev, o, tok, prompt);
+    if (o.format == "q8") return generate<k::Format::q8, KernelT, C>(*dev, o, tok, prompt);
+    if (o.format == "bf16") return generate<k::Format::bf16, KernelT, C>(*dev, o, tok, prompt);
     std::println(stderr, "unknown --format {} (q4, q8 or bf16)", o.format);
     return 1;
 }
@@ -222,10 +229,9 @@ int main(int argc, char** argv) {
         }
     }
     if (positional.size() != 2) {
-        std::println(
-            stderr,
-            "usage: qwen3 <model dir> \"prompt\" [--format q4|q8|bf16] [--backend metal|webgpu|opencl] [--tokens N] "
-            "[--depth D] [--raw] [--ids] [--no-prefill] [--warmup]");
+        std::println(stderr,
+                     "usage: qwen3 <model dir> \"prompt\" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] "
+                     "[--tokens N] [--depth D] [--raw] [--ids] [--no-prefill] [--warmup]");
         return 2;
     }
     if (o.tokens == 0 || o.depth == 0) {
@@ -245,12 +251,27 @@ int main(int argc, char** argv) {
               : "<|im_start|>user\n" + o.prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     const std::vector<int> prompt = tok->encode(text);
 
+    // Whether to run on this backend: the one asked for, or the first if none was.
+    auto chosen = [&](const char* name) {
+        if (o.backend.empty()) o.backend = name;
+        return o.backend == name;
+    };
+#ifdef PLGPU_HAVE_METAL
     namespace mr = plgpu::metal_runtime;
+    if (chosen("metal")) return generate_any<mr::Kernel, k::kMetalPrefill>(mr::Device::create(), o, *tok, prompt);
+#endif
+#ifdef PLGPU_HAVE_CUDA
+    namespace cu = plgpu::cuda_runtime;
+    if (chosen("cuda")) return generate_any<cu::Kernel, k::kCudaPrefill>(cu::Device::create(), o, *tok, prompt);
+#endif
+#ifdef PLGPU_HAVE_WEBGPU
     namespace wr = plgpu::webgpu_runtime;
+    if (chosen("webgpu")) return generate_any<wr::Kernel, k::kWebGpuPrefill>(wr::Device::create(), o, *tok, prompt);
+#endif
+#ifdef PLGPU_HAVE_OPENCL
     namespace cr = plgpu::opencl_runtime;
-    if (o.backend == "metal") return generate_any<mr::Kernel>(mr::Device::create(), o, *tok, prompt);
-    if (o.backend == "webgpu") return generate_any<wr::Kernel>(wr::Device::create(), o, *tok, prompt);
-    if (o.backend == "opencl") return generate_any<cr::Kernel>(cr::Device::create(), o, *tok, prompt);
-    std::println(stderr, "unknown --backend {} (metal, webgpu or opencl)", o.backend);
+    if (chosen("opencl")) return generate_any<cr::Kernel, k::kOpenClPrefill>(cr::Device::create(), o, *tok, prompt);
+#endif
+    std::println(stderr, "this build has no --backend {}", o.backend);
     return 2;
 }

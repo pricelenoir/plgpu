@@ -1,0 +1,12 @@
+# find_package(plgpu): the header-only library (plgpu::plgpu) and, on Apple platforms, the Metal and OpenCL runtimes
+# (plgpu::metal, plgpu::opencl). The other runtimes' headers are installed too: link wgpu-native, or libcuda and NVRTC,
+# yourself to use them.
+@PACKAGE_INIT@
+
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
+  message(WARNING "plgpu needs GCC >= 16 for C++26 reflection (-freflection); this project uses "
+                  "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/plgpuTargets.cmake")
+check_required_components(plgpu)

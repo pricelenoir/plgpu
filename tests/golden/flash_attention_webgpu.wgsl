@@ -70,11 +70,39 @@ fn flash_attention_webgpu(@builtin(workgroup_id) plgpu_wg: vec3<u32>, @builtin(n
     workgroupBarrier();
     var v16: array<f32, 4>;
     v16[0] = v15[0]; v16[1] = v15[1]; v16[2] = v15[2]; v16[3] = v15[3];
-    for (var kk = 0u; kk < 64u; kk += 4u) {
+    for (var kk = 0u; kk < 64u; kk += 32u) {
       v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u]);
       v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u]);
       v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u]);
       v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 1u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 1u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 1u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 1u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 1u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 1u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 1u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 1u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 2u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 2u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 2u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 2u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 2u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 2u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 2u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 2u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 3u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 3u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 3u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 3u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 3u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 3u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 3u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 3u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 4u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 4u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 4u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 4u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 4u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 4u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 4u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 4u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 5u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 5u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 5u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 5u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 5u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 5u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 5u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 5u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 6u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 6u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 6u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 6u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 6u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 6u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 6u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 6u]);
+      v16[0] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 7u], v13[((tid % 4u) * 4u + 0u) * 17u + kk / 4u + 7u]);
+      v16[1] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 7u], v13[((tid % 4u) * 4u + 1u) * 17u + kk / 4u + 7u]);
+      v16[2] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 7u], v13[((tid % 4u) * 4u + 2u) * 17u + kk / 4u + 7u]);
+      v16[3] += dot(v3[(tid / 4u) * 1u * 16u + kk / 4u + 7u], v13[((tid % 4u) * 4u + 3u) * 17u + kk / 4u + 7u]);
     }
     var v17: array<u32, 4>; v17[0] = v12 + ((tid % 4u) * 4u + 1u * 0u); v17[1] = v12 + ((tid % 4u) * 4u + 1u * 1u); v17[2] = v12 + ((tid % 4u) * 4u + 1u * 2u); v17[3] = v12 + ((tid % 4u) * 4u + 1u * 3u);
     var v18: array<u32, 4>; v18[0] = v0 + (tid / 4u); v18[1] = v0 + (tid / 4u); v18[2] = v0 + (tid / 4u); v18[3] = v0 + (tid / 4u);
@@ -102,13 +130,23 @@ fn flash_attention_webgpu(@builtin(workgroup_id) plgpu_wg: vec3<u32>, @builtin(n
     workgroupBarrier();
     var v34: array<f32, 16>;
     v34[0] = v32[0]; v34[1] = v32[1]; v34[2] = v32[2]; v34[3] = v32[3]; v34[4] = v32[4]; v34[5] = v32[5]; v34[6] = v32[6]; v34[7] = v32[7]; v34[8] = v32[8]; v34[9] = v32[9]; v34[10] = v32[10]; v34[11] = v32[11]; v34[12] = v32[12]; v34[13] = v32[13]; v34[14] = v32[14]; v34[15] = v32[15];
-    for (var kk = 0u; kk < 16u; kk++) {
-      let plgpu_a0 = v33[(tid / 4u) * 1u * 16u + kk];
-      let plgpu_b0 = v14[(kk * 64u + (tid % 4u) * 16u + 0u) / 4u];
-      let plgpu_b1 = v14[(kk * 64u + (tid % 4u) * 16u + 4u) / 4u];
-      let plgpu_b2 = v14[(kk * 64u + (tid % 4u) * 16u + 8u) / 4u];
-      let plgpu_b3 = v14[(kk * 64u + (tid % 4u) * 16u + 12u) / 4u];
-      v34[0] += plgpu_a0 * plgpu_b0[0]; v34[1] += plgpu_a0 * plgpu_b0[1]; v34[2] += plgpu_a0 * plgpu_b0[2]; v34[3] += plgpu_a0 * plgpu_b0[3]; v34[4] += plgpu_a0 * plgpu_b1[0]; v34[5] += plgpu_a0 * plgpu_b1[1]; v34[6] += plgpu_a0 * plgpu_b1[2]; v34[7] += plgpu_a0 * plgpu_b1[3]; v34[8] += plgpu_a0 * plgpu_b2[0]; v34[9] += plgpu_a0 * plgpu_b2[1]; v34[10] += plgpu_a0 * plgpu_b2[2]; v34[11] += plgpu_a0 * plgpu_b2[3]; v34[12] += plgpu_a0 * plgpu_b3[0]; v34[13] += plgpu_a0 * plgpu_b3[1]; v34[14] += plgpu_a0 * plgpu_b3[2]; v34[15] += plgpu_a0 * plgpu_b3[3];
+    for (var kk = 0u; kk < 16u; kk += 2u) {
+      {
+        let plgpu_a0 = v33[(tid / 4u) * 1u * 16u + kk];
+        let plgpu_b0 = v14[(kk * 64u + (tid % 4u) * 16u + 0u) / 4u];
+        let plgpu_b1 = v14[(kk * 64u + (tid % 4u) * 16u + 4u) / 4u];
+        let plgpu_b2 = v14[(kk * 64u + (tid % 4u) * 16u + 8u) / 4u];
+        let plgpu_b3 = v14[(kk * 64u + (tid % 4u) * 16u + 12u) / 4u];
+        v34[0] += plgpu_a0 * plgpu_b0[0]; v34[1] += plgpu_a0 * plgpu_b0[1]; v34[2] += plgpu_a0 * plgpu_b0[2]; v34[3] += plgpu_a0 * plgpu_b0[3]; v34[4] += plgpu_a0 * plgpu_b1[0]; v34[5] += plgpu_a0 * plgpu_b1[1]; v34[6] += plgpu_a0 * plgpu_b1[2]; v34[7] += plgpu_a0 * plgpu_b1[3]; v34[8] += plgpu_a0 * plgpu_b2[0]; v34[9] += plgpu_a0 * plgpu_b2[1]; v34[10] += plgpu_a0 * plgpu_b2[2]; v34[11] += plgpu_a0 * plgpu_b2[3]; v34[12] += plgpu_a0 * plgpu_b3[0]; v34[13] += plgpu_a0 * plgpu_b3[1]; v34[14] += plgpu_a0 * plgpu_b3[2]; v34[15] += plgpu_a0 * plgpu_b3[3];
+      }
+      {
+        let plgpu_a0 = v33[(tid / 4u) * 1u * 16u + (kk + 1u)];
+        let plgpu_b0 = v14[((kk + 1u) * 64u + (tid % 4u) * 16u + 0u) / 4u];
+        let plgpu_b1 = v14[((kk + 1u) * 64u + (tid % 4u) * 16u + 4u) / 4u];
+        let plgpu_b2 = v14[((kk + 1u) * 64u + (tid % 4u) * 16u + 8u) / 4u];
+        let plgpu_b3 = v14[((kk + 1u) * 64u + (tid % 4u) * 16u + 12u) / 4u];
+        v34[0] += plgpu_a0 * plgpu_b0[0]; v34[1] += plgpu_a0 * plgpu_b0[1]; v34[2] += plgpu_a0 * plgpu_b0[2]; v34[3] += plgpu_a0 * plgpu_b0[3]; v34[4] += plgpu_a0 * plgpu_b1[0]; v34[5] += plgpu_a0 * plgpu_b1[1]; v34[6] += plgpu_a0 * plgpu_b1[2]; v34[7] += plgpu_a0 * plgpu_b1[3]; v34[8] += plgpu_a0 * plgpu_b2[0]; v34[9] += plgpu_a0 * plgpu_b2[1]; v34[10] += plgpu_a0 * plgpu_b2[2]; v34[11] += plgpu_a0 * plgpu_b2[3]; v34[12] += plgpu_a0 * plgpu_b3[0]; v34[13] += plgpu_a0 * plgpu_b3[1]; v34[14] += plgpu_a0 * plgpu_b3[2]; v34[15] += plgpu_a0 * plgpu_b3[3];
+      }
     }
     var v35: array<f32, 16>; v35[0] = v31[0] + v34[0]; v35[1] = v31[1] + v34[1]; v35[2] = v31[2] + v34[2]; v35[3] = v31[3] + v34[3]; v35[4] = v31[4] + v34[4]; v35[5] = v31[5] + v34[5]; v35[6] = v31[6] + v34[6]; v35[7] = v31[7] + v34[7]; v35[8] = v31[8] + v34[8]; v35[9] = v31[9] + v34[9]; v35[10] = v31[10] + v34[10]; v35[11] = v31[11] + v34[11]; v35[12] = v31[12] + v34[12]; v35[13] = v31[13] + v34[13]; v35[14] = v31[14] + v34[14]; v35[15] = v31[15] + v34[15];
     v9 = v23;

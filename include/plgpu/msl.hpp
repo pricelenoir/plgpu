@@ -328,7 +328,7 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
     // Register-level conversions. If every simdgroup owns exactly one 8-row block of every non-staged 2-D tile (R = 8 *
     // simdgroups), the rows layout uses the dot fragments' own register mapping instead of contiguous columns: element
     // e of lane l sits at row sg*8 + (l/2)%4 + 4*(l/16), column (e/2)*8 + 2*(l%2) + 4*((l/8)%2) + e%2
-    // (simdgroup_float8x8's thread_elements(), as measured on an M1 Pro). Then fragment -> rows is a register copy, a
+    // (simdgroup_float8x8's thread_elements() on Apple GPUs). Then fragment -> rows is a register copy, a
     // rows tile feeds a dot's A operand without staging, and row reductions shuffle across lanes xor 1 and xor 8.
     // Otherwise, the conversions above through threadgroup memory.
     const int simdgroups = threads / 32;
@@ -632,8 +632,8 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
         shared_added = shared_loaded = false;
     };
     // A statement over this simdgroup's fragments is written once with `fr`/`fc`, then *unrolled* with constant indices
-    // (close_fragments). With 4x4 fragments per simdgroup, Metal didn't unroll the
-    // loops and gemm_64_64_32_128 ran 70x slower (157 ms vs 2.2 ms); constant indices keep the matrices in registers.
+    // (close_fragments): constant indices keep the matrices in registers. Metal doesn't unroll loops over many
+    // fragments itself, and then keeps the matrices in memory.
     std::size_t frag_mark = 0;
     int frag_rows = 0, frag_cols = 0;  // 0: that index doesn't appear
     auto open_fragments = [&](int rows, int cols) {
@@ -880,8 +880,8 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
         body.append_uint(static_cast<unsigned>(cols - 1));
     };
 
-    // Staging copies are emitted lazily so that consecutive load_blocks of equal size share one copy loop: two separate
-    // 8-iteration copy loops made the 32x32 GEMM 1.4x slower than one fused loop with both loads.
+    // Staging copies are emitted lazily so that consecutive load_blocks of equal size share one copy loop: one
+    // fused loop with both loads is faster than two loops.
     std::vector<std::size_t> pending_staging;
     auto flush_staging = [&] {
         if (pending_staging.empty()) return;
@@ -895,15 +895,13 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
             }
             const int size = g.nodes[pending_staging[first]].size;
             // Vectorized, coalesced copies: each thread copies 4-element chunks with one packed_float4 load from device
-            // memory, so consecutive threads read consecutive 16 bytes. With scalar copies (si striding by T) a 2048^3
-            // GEMM ran at 2.3 TFLOPS instead of 3.3.
+            // memory, so consecutive threads read consecutive 16 bytes. These copies limit a GEMM's speed.
             bool vec = true;
             for (std::size_t p = first; p < last; ++p) {
                 const Type t = g.nodes[pending_staging[p]].type;
                 vec = vec && (t == Type::f32 || t == Type::f16);  // half blocks copy as packed_half4
             }
-            // When the chunks divide evenly over the threads, the copy is unrolled with constant offsets (a runtime
-            // loop of one or two iterations measured ~3% slower in GEMM).
+            // When the chunks divide evenly over the threads, the copy is unrolled with constant offsets.
             const int unrolled = vec && (size / 4) % threads == 0 && size / 4 / threads <= 8 ? size / 4 / threads : 0;
             // Checked mode: one uniform test per block of its last element; an out-of-bounds block isn't copied (its
             // staged contents are stale) and sets the argument's fault bit.
@@ -953,7 +951,7 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
                 const Node& n = g.nodes[id];
                 // Transposed (element (r, c) from memory row c, column r): staged in memory's own order, s[c * R + r],
                 // so the copy is the plain one with R columns per memory row. dot transposes it in simdgroup_load:
-                // writing down the columns instead was a 4-way bank conflict per store, 12-15% of GEMM.
+                // writing down the columns instead would make every store a 4-way bank conflict.
                 const bool t = n.imm_i != 0;
                 const int mcols = t ? n.size / n.cols : n.cols;  // staged elements per memory row
                 indent();
@@ -1515,6 +1513,8 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
                     close_brace();
                     break;
                 }
+                // Without the pragma Metal's compiler keeps the loop from 4 iterations on.
+                body += "#pragma clang loop unroll(full)\n";
                 indent();
                 body += "for (uint kk = 0; kk < ";
                 body.append_uint(static_cast<unsigned>(a.cols));

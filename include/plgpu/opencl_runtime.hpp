@@ -3,8 +3,8 @@
 // Shaped like webgpu_runtime.hpp, so the GPU tests that take a Device run on it unchanged: Device::create(), typed
 // buffers, upload() / download(), load<K>(), a typed dispatch that takes the kernel's own argument struct, and
 // batch() / commit() / wait().
-// * GCC compiles against the SDK's <OpenCL/opencl.h> (plain C) and links -framework OpenCL: CMake target
-//   plgpu_opencl. Apple deprecated OpenCL in macOS 10.14; CL_SILENCE_DEPRECATION hides the warnings.
+// * CMake target plgpu_opencl. On macOS, the SDK's <OpenCL/opencl.h> (plain C) and -framework OpenCL: Apple deprecated
+//   OpenCL in macOS 10.14, and CL_SILENCE_DEPRECATION hides the warnings. Elsewhere, Khronos's <CL/cl.h> and loader.
 // * Kernel arguments are positional: the used members of the argument struct in member order (the emitter declares
 //   exactly those, by plgpu::used_params' rule), then the hidden plgpu_count when the kernel has one. Slots don't
 //   apply.
@@ -13,15 +13,20 @@
 // * One in-order queue: a batch enqueues as it goes, commit() flushes, wait() is clFinish. Timing is wall clock.
 #pragma once
 
+#ifdef __APPLE__
 #ifndef CL_SILENCE_DEPRECATION
 #define CL_SILENCE_DEPRECATION
 #endif
 #include <OpenCL/opencl.h>
+#else
+#ifndef CL_TARGET_OPENCL_VERSION
+#define CL_TARGET_OPENCL_VERSION 120
+#endif
+#include <CL/cl.h>
+#endif
 
 #include <plgpu/detail/runtime.hpp>
 
-#include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -62,15 +67,11 @@ private:
     detail::KernelHandle kernel_, aligned_kernel_;
 };
 
-struct DispatchTiming {
-    double seconds;  // wall clock: flush + finish
-};
+using DispatchTiming = plgpu::detail::WallClockTiming;
 
 class Device {
 public:
-    struct Groups {
-        std::size_t x = 1, y = 1, z = 1;
-    };
+    using Groups = plgpu::detail::Groups;
 
     static std::expected<Device, std::string> create() {
         cl_platform_id platform = nullptr;
@@ -163,7 +164,7 @@ public:
                 return std::unexpected(e.error());
             }
         }
-        // The device may allow fewer threads per work-group than K's program has (256 on the M1 Pro).
+        // The device may allow fewer threads per work-group than K's program has (Apple's OpenCL: 256).
         constexpr std::size_t kThreads = plgpu::detail::kGroupThreads<K>;
         std::size_t most = 0;
         clGetKernelWorkGroupInfo(kernel.kernel_.get(), device_, CL_KERNEL_WORK_GROUP_SIZE, sizeof most, &most, nullptr);
@@ -191,92 +192,48 @@ public:
     }
 
     // Many dispatches, one flush. The queue is in order, so each kernel sees the previous one's writes.
-    class Batch {
-    public:
-        using Groups = Device::Groups;
-        template <auto K>
-        std::expected<void, std::string> dispatch(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
-                                                  std::size_t count) {
-            const std::size_t groups = std::max<std::size_t>(plgpu::detail::groups_for<K>(count), 1);
-            return enqueue(kernel, args, {groups, 1, 1}, static_cast<cl_uint>(count));
-        }
-        template <auto K>
-            requires(plgpu::detail::kernel_traits<decltype(K)>::threads > 0)
-        std::expected<void, std::string> dispatch(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
-                                                  Groups groups) {
-            return enqueue(kernel, args, groups, static_cast<cl_uint>(groups.x));
-        }
-
-        // A flushed batch the CPU hasn't waited for yet.
-        class InFlight {
-        public:
-            std::expected<DispatchTiming, std::string> wait() {
-                const cl_int err = clFinish(dev_->queue_.get());
-                waited_ = true;
-                if (err != CL_SUCCESS) return std::unexpected(detail::error("clFinish", err));
-                return DispatchTiming{std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count()};
-            }
-            InFlight(InFlight&& o) noexcept : dev_(o.dev_), t0_(o.t0_), waited_(std::exchange(o.waited_, true)) {}
-            InFlight& operator=(InFlight&&) = delete;
-            ~InFlight() {
-                if (!waited_) clFinish(dev_->queue_.get());
-            }
-
-        private:
-            friend class Batch;
-            InFlight(const Device* dev, std::chrono::steady_clock::time_point t0) : dev_(dev), t0_(t0) {}
-            const Device* dev_;
-            std::chrono::steady_clock::time_point t0_;
-            bool waited_ = false;
-        };
-
-        InFlight commit() {
-            clFlush(dev_->queue_.get());
-            return InFlight(dev_, t0_);
-        }
-        std::expected<DispatchTiming, std::string> run() { return commit().wait(); }
-
-    private:
-        friend class Device;
-        explicit Batch(const Device& dev) : dev_(&dev), t0_(std::chrono::steady_clock::now()) {}
-
-        template <auto K>
-        std::expected<void, std::string> enqueue(const Kernel<K>& kernel, const plgpu::args_of<K>& args, Groups groups,
-                                                 cl_uint count) {
-            const bool aligned = kernel.aligned_kernel_ && plgpu::detail::fits_aligned<K>(args);
-            cl_kernel k = (aligned ? kernel.aligned_kernel_ : kernel.kernel_).get();
-            cl_uint index = 0;
-            std::string failed;
-            auto bound = plgpu::detail::bind_arguments<K>(args, [&](const plgpu::HostBinding& h) {
-                cl_mem m = static_cast<cl_mem>(h.buffer);
-                const cl_int err =
-                    h.bytes ? clSetKernelArg(k, index, h.size, h.bytes) : clSetKernelArg(k, index, sizeof m, &m);
-                if (err != CL_SUCCESS)
-                    failed = detail::error("clSetKernelArg", err) + " for `" + std::string(h.name) + "`";
-                ++index;
-            });
-            if (!bound) return bound;
-            if (!failed.empty()) return std::unexpected(std::move(failed));
-            if constexpr (plgpu::needs_count<K>()) {
-                if (cl_int err = clSetKernelArg(k, index, sizeof count, &count); err != CL_SUCCESS) {
-                    return std::unexpected(detail::error("clSetKernelArg (plgpu_count)", err));
-                }
-            }
-            constexpr std::size_t kThreads = plgpu::detail::kGroupThreads<K>;
-            const std::size_t global[3] = {groups.x * kThreads, groups.y, groups.z}, local[3] = {kThreads, 1, 1};
-            const cl_int err =
-                clEnqueueNDRangeKernel(dev_->queue_.get(), k, 3, nullptr, global, local, 0, nullptr, nullptr);
-            if (err != CL_SUCCESS) return std::unexpected(detail::error("clEnqueueNDRangeKernel", err));
-            return {};
-        }
-        const Device* dev_;
-        std::chrono::steady_clock::time_point t0_;
-    };
+    using Batch = plgpu::detail::QueueBatch<Device>;
     Batch batch() const { return Batch(*this); }
 
 private:
     Device(cl_device_id d, detail::Context c, detail::Queue q)
         : device_(d), context_(std::move(c)), queue_(std::move(q)) {}
+
+    friend Batch;
+    template <auto K>
+    std::expected<void, std::string> launch(const Kernel<K>& kernel, const plgpu::args_of<K>& args, Groups groups,
+                                            cl_uint count) const {
+        const bool aligned = kernel.aligned_kernel_ && plgpu::detail::fits_aligned<K>(args);
+        cl_kernel k = (aligned ? kernel.aligned_kernel_ : kernel.kernel_).get();
+        cl_uint index = 0;
+        std::string failed;
+        auto bound = plgpu::detail::bind_arguments<K>(args, [&](const plgpu::HostBinding& h) {
+            cl_mem m = static_cast<cl_mem>(h.buffer);
+            const cl_int err =
+                h.bytes ? clSetKernelArg(k, index, h.size, h.bytes) : clSetKernelArg(k, index, sizeof m, &m);
+            if (err != CL_SUCCESS) failed = detail::error("clSetKernelArg", err) + " for `" + std::string(h.name) + "`";
+            ++index;
+        });
+        if (!bound) return bound;
+        if (!failed.empty()) return std::unexpected(std::move(failed));
+        if constexpr (plgpu::needs_count<K>()) {
+            if (cl_int err = clSetKernelArg(k, index, sizeof count, &count); err != CL_SUCCESS) {
+                return std::unexpected(detail::error("clSetKernelArg (plgpu_count)", err));
+            }
+        }
+        constexpr std::size_t kThreads = plgpu::detail::kGroupThreads<K>;
+        const std::size_t global[3] = {groups.x * kThreads, groups.y, groups.z}, local[3] = {kThreads, 1, 1};
+        const cl_int err = clEnqueueNDRangeKernel(queue_.get(), k, 3, nullptr, global, local, 0, nullptr, nullptr);
+        if (err != CL_SUCCESS) return std::unexpected(detail::error("clEnqueueNDRangeKernel", err));
+        return {};
+    }
+    void flush() const { clFlush(queue_.get()); }
+    std::expected<void, std::string> finish() const {
+        if (const cl_int err = clFinish(queue_.get()); err != CL_SUCCESS) {
+            return std::unexpected(detail::error("clFinish", err));
+        }
+        return {};
+    }
 
     std::expected<void, std::string> build(std::string_view source, const std::string& name, detail::Program& program,
                                            detail::KernelHandle& kernel) const {

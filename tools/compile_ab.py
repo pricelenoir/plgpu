@@ -6,7 +6,7 @@
                           "new|-Iinclude -DPLGPU_KERNEL=3 bench/compile_cost/matmul.cpp"
 
 Uses tools/compile_cost.sh's flags. Prints the median and range of `g++ -c` wall time per variant. Run-to-run drift
-is 0.05-0.1 s on the M1 Pro, as large as most effects, which is why one-variant-at-a-time timings mislead.
+is as large as most effects, so timing one variant after the other misleads.
 """
 import statistics
 import subprocess

@@ -8,6 +8,7 @@
 #include <plgpu/plgpu.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,70 @@ std::expected<void, std::string> bind_arguments(const args_of<K>& args, Bind bin
     }
     return {};
 }
+
+// A grid of programs.
+struct Groups {
+    std::size_t x = 1, y = 1, z = 1;
+};
+
+struct WallClockTiming {
+    double seconds;  // from the batch's creation to the end of its work, on the host's clock
+};
+
+// Many dispatches in one go, for a runtime with one in-order queue: each dispatch is queued as it's added and sees the
+// previous one's writes. Device has launch(kernel, args, groups, count), flush() (start what's queued) and finish()
+// (wait for all of it).
+template <class Device>
+class QueueBatch {
+public:
+    using Groups = plgpu::detail::Groups;
+
+    explicit QueueBatch(const Device& dev) : dev_(&dev), t0_(std::chrono::steady_clock::now()) {}
+
+    // `count` is threads for an elementwise kernel, programs for a program kernel.
+    template <template <auto> class KernelT, auto K>
+    std::expected<void, std::string> dispatch(const KernelT<K>& kernel, const args_of<K>& args, std::size_t count) {
+        const std::size_t groups = std::max<std::size_t>(groups_for<K>(count), 1);
+        return dev_->launch(kernel, args, Groups{groups, 1, 1}, static_cast<unsigned>(count));
+    }
+    template <template <auto> class KernelT, auto K>
+        requires(kernel_traits<decltype(K)>::threads > 0)
+    std::expected<void, std::string> dispatch(const KernelT<K>& kernel, const args_of<K>& args, Groups groups) {
+        return dev_->launch(kernel, args, groups, static_cast<unsigned>(groups.x));
+    }
+
+    // A submitted batch the CPU hasn't waited for yet.
+    class InFlight {
+    public:
+        std::expected<WallClockTiming, std::string> wait() {
+            waited_ = true;
+            if (auto e = dev_->finish(); !e) return std::unexpected(e.error());
+            return WallClockTiming{std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count()};
+        }
+        InFlight(InFlight&& o) noexcept : dev_(o.dev_), t0_(o.t0_), waited_(std::exchange(o.waited_, true)) {}
+        InFlight& operator=(InFlight&&) = delete;
+        ~InFlight() {
+            if (!waited_) (void)dev_->finish();
+        }
+
+    private:
+        friend class QueueBatch;
+        InFlight(const Device* dev, std::chrono::steady_clock::time_point t0) : dev_(dev), t0_(t0) {}
+        const Device* dev_;
+        std::chrono::steady_clock::time_point t0_;
+        bool waited_ = false;
+    };
+
+    InFlight commit() {
+        dev_->flush();
+        return InFlight(dev_, t0_);
+    }
+    std::expected<WallClockTiming, std::string> run() { return commit().wait(); }
+
+private:
+    const Device* dev_;
+    std::chrono::steady_clock::time_point t0_;
+};
 
 // Device::dispatch for a runtime whose batches have no repeat count of their own.
 template <class Batch, class Kernel, class Args, class Grid>

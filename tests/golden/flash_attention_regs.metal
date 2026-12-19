@@ -60,6 +60,7 @@ kernel void flash_attention(device float* out [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 v15[1][4];
     v15[0][0] = v14[0][0]; v15[0][1] = v14[0][1]; v15[0][2] = v14[0][2]; v15[0][3] = v14[0][3];
+#pragma clang loop unroll(full)
     for (uint kk = 0; kk < 64; kk += 8) {
       simdgroup_float8x8 a_frag[1], b_frag[4];
       simdgroup_load(a_frag[0], v3 + (sg * 8 + 8 * 0) * 64 + kk, 64);

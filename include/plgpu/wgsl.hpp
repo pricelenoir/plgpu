@@ -22,6 +22,8 @@
 #include <plgpu/graph.hpp>
 #include <plgpu/trace.hpp>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +40,7 @@ struct wgsl {};
 struct wgsl_subgroups {};
 // OpenCL C 1.2: WGSL's lowering, spelled for OpenCL by the same emitter.
 struct opencl {};
-// CUDA C++: the same lowering spelled for CUDA, checked by clang (PTX) and a CPU emulator; untested on NVIDIA hardware.
+// CUDA C++: the same lowering spelled for CUDA. NVRTC or nvcc compiles it.
 struct cuda {};
 
 namespace wgsl_emit {
@@ -176,15 +178,14 @@ constexpr bool is_reserved_cu(std::string_view name) {
         "private", "protected", "public", "register", "return", "short", "signed", "sizeof", "static", "struct",
         "switch", "template", "this", "throw", "try", "typedef", "typename", "union", "unsigned", "using", "virtual",
         "void", "volatile", "while", "threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize", "float4", "uint3",
-        "make_float4", "make_uint3", "max", "min", "expf", "sqrtf", "rsqrtf", "atomicAdd", "as_float", "as_int",
+        "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf", "atomicAdd", "as_float", "as_int",
         "as_uint", "dot", "__syncthreads", "__shfl_xor_sync"});
     // clang-format on
 }
 
 // Whether a vector program (program<T, V>) uses the blocked layout in WGSL: only when it loads narrow storage types
 // (bf16, int8, uint8), which live in u32 words and gain from loading a whole word per chunk. f32-only vector programs
-// keep the cyclic layout: WGSL can't reinterpret array<f32> as vec4, and cyclic scalar loads are already coalesced
-// (gemv<f32> at 154 GB/s).
+// keep the cyclic layout: WGSL can't reinterpret array<f32> as vec4, and cyclic scalar loads are already coalesced.
 constexpr bool vector_layout(const Graph& g) {
     if (g.vector <= 1) return false;
     bool narrow = false;
@@ -271,8 +272,7 @@ constexpr void emit_reduce_helper(detail::text& out, int kind, int ty, int threa
     }
     if (sub) {  // per subgroup in registers, then one value per subgroup through workgroup memory
         head(": a subgroup reduction, then the subgroups' results through workgroup memory.");
-        // Second stage: every subgroup reduces the per-subgroup results again, one read per lane (a T/size-way loop
-        // in every thread measured 2x slower than the tree for softmax's 1024 threads).
+        // Second stage: every subgroup reduces the per-subgroup results again, one read per lane.
         out += " {\n  let s = ";
         out += kSubgroupOps[kind];
         out += "(v);\n  if (plgpu_lane == 0u) { plgpu_scratch[tid / plgpu_sgsize] = ";
@@ -396,8 +396,8 @@ constexpr std::string_view barrier_c(bool cu) { return cu ? "__syncthreads();" :
 constexpr std::string_view local_param(bool cu) { return cu ? "" : "__local "; }
 constexpr void emit_reduce_helper_cl(detail::text& out, int kind, int ty, int threads, int p2, bool cu = false) {
     const std::string_view T = kTypeNames[ty];
-    // In programs of <= 32 threads, OpenCL folds all partials in every thread after one barrier (the tree's 7 barriers
-    // were ~25% of a q4 decode GEMV). Same values, same order in every thread: the result stays uniform.
+    // In programs of <= 32 threads, OpenCL folds all partials in every thread after one barrier instead of the
+    // tree's 7. Same values, same order in every thread: the result stays uniform.
     const bool flat = !cu && threads <= 32;
     out += "\n// Workgroup-wide ";
     out += kReduceNames[kind];
@@ -419,7 +419,7 @@ constexpr void emit_reduce_helper_cl(detail::text& out, int kind, int ty, int th
     if (flat) {
         out += "\n  ";
         out += T;
-        out += " r = ";  // from the identity over all T: Apple's compiler made 1..T 2.2x slower
+        out += " r = ";  // from the identity over all T: Apple's compiler makes slower code for 1..T
         out += kIdentityCl[kind][ty];
         out += ";\n  for (u32 i = 0u; i < ";
         out.append_uint(static_cast<unsigned>(threads));
@@ -636,8 +636,10 @@ constexpr void check_supported(const Graph& g, Dialect dialect) {
 
 // A staged block's layout. vec_rows: row-major, 4 elements per vec4. vec_memory: a transposed block in memory order
 // (staged column c's R values contiguous, at c * (R/4 + 1) vec4s: the extra vec4 spreads the columns a simdgroup reads
-// over the banks).
-enum class Staged : unsigned char { scalar, vec_rows, vec_memory };
+// over the banks). tensor: halves for CUDA's tensor cores, in memory order (a transposed block's transpose) and in
+// strips 8 wide: element (r, c) of R rows is at (c / 8 * R + r) * 8 + c % 8. A multiply reads an 8x8 piece, which is
+// then 128 contiguous bytes: one word from each of shared memory's 32 banks, so no two lanes wait for the same bank.
+enum class Staged : unsigned char { scalar, vec_rows, vec_memory, tensor };
 
 // How a kernel's 2-D tiles map onto its threads: decided from the graph before anything is written.
 struct Layout {
@@ -646,17 +648,21 @@ struct Layout {
     int rows_g = 0;                   // G: threads per row, in rows mode
     bool uses_staging = false;        // any block staged through workgroup memory
     bool vec_staging = false;         // outside rows mode: every staged block is a vec4 array
+    bool tensor = false;              // CUDA: every dot runs on the tensor cores, see plan_layout
+    bool tensor_rows = false;         // the same in rows mode: each result moves to rows through shared memory
     std::vector<Staged> staged = {};  // per node
 
     // A 2-D tile's register block per thread (the WGSL lowering of the fragment layout).
+    // Tensor cores: a warp's block instead, whose 16x8 fragments are spread over its lanes 4 values each.
     constexpr detail::TileSplit split(const Node& n) const {
+        if (tensor) return detail::split_tile(n.size / n.cols, n.cols, threads / 32, 16, 8);
         if (rows_mode) return detail::TileSplit{n.size / n.cols, rows_g, 1, n.cols / rows_g, true};
         return detail::split_tile(n.size / n.cols, n.cols, threads);
     }
 };
 
-// cl: a C-family spelling, which can stage half blocks as vec4s too.
-constexpr Layout plan_layout(const Graph& g, bool cl) {
+constexpr Layout plan_layout(const Graph& g, Dialect dialect) {
+    const bool cl = dialect != Dialect::wgsl;  // a C-family spelling, which can stage half blocks as vec4s too
     const int threads = g.threads;
     Layout l{.threads = threads};
     for (const Node& n : g.nodes) l.uses_staging = l.uses_staging || n.op == Op::load_block || n.op == Op::stage_end;
@@ -688,11 +694,53 @@ constexpr Layout plan_layout(const Graph& g, bool cl) {
         }
     }
     if (l.rows_mode) l.rows_g = threads / rows_r;
+    // A block of halves as the buffer has them, with no bounds: what the tensor cores' staging can copy.
+    auto half_block = [&](const Node& n) {
+        return n.op == Op::load_block && n.type == Type::f16 && g.params[n.param].type == Type::f16 && n.d < 0;
+    };
+    // Tensor cores: a warp multiplies a 16x8 by an 8x8 block of halves in one instruction (PTX ISA, "mma.sync"),
+    // several times the FP32 units' rate. Both operands are read along k, so A must be a plain block and B a transposed
+    // one, whole buffers of halves. All or nothing per kernel, as the tiles then have the instruction's register
+    // layout.
+    if (dialect == Dialect::cuda && !l.rows_mode && l.uses_staging && threads % 32 == 0) {
+        auto fits = [&](const Node& n) {
+            if (n.op == Op::stage_end) return false;
+            if (n.op == Op::load_block) return half_block(n);
+            if (n.op == Op::dot) {
+                const Node &a = g.nodes[n.a], &b = g.nodes[n.b];
+                if (a.op != Op::load_block || b.op != Op::load_block || a.imm_i != 0 || b.imm_i == 0 ||
+                    a.cols % 8 != 0) {
+                    return false;
+                }
+            }
+            if (!is_2d(n) || n.op == Op::store_block) return true;
+            const int r = n.size / n.cols;
+            return r % 16 == 0 && n.cols % 8 == 0 && detail::split_tile(r, n.cols, threads / 32, 16, 8).ok;
+        };
+        l.tensor = std::ranges::all_of(g.nodes, fits);
+    }
+    // In rows mode A may also be a rows tile of halves, and B a plain block (a lane then packs its two k values from
+    // two rows). The fragments are dealt to the warps, so any split of the tile works.
+    if (dialect == Dialect::cuda && l.rows_mode && threads % 32 == 0) {
+        bool any = false;
+        l.tensor_rows = std::ranges::all_of(g.nodes, [&](const Node& n) {
+            if (n.op == Op::dot) {
+                const Node &a = g.nodes[n.a], &b = g.nodes[n.b];
+                any = true;
+                const bool rows_tile = a.op != Op::load_block && a.op != Op::stage_end && a.type == Type::f16;
+                return (rows_tile || (half_block(a) && a.imm_i == 0)) && half_block(b) && a.cols % 8 == 0 &&
+                       n.size / n.cols % 16 == 0 && n.cols % 8 == 0;
+            }
+            return std::ranges::none_of(std::array{n.a, n.b, n.c, n.d},
+                                        [&](int o) { return o >= 0 && g.nodes[o].op == Op::load_block; });
+        });
+        l.tensor_rows = l.tensor_rows && any;
+    }
     // Vector staging. Outside rows mode a staged block's only reader is dot, so staged blocks can be vec4<f32> arrays:
     // each thread stages whole vec4s, and dot loads a thread's A rows (4 k values each) and B columns as vec4s, kk
-    // unrolled by 4. Metal's compiler doesn't merge scalar workgroup loads: GEMM -40 to -45%. All or nothing per
-    // kernel, so a staged block never needs two layouts.
-    l.vec_staging = !l.rows_mode && l.uses_staging;
+    // unrolled by 4. Metal's compiler doesn't merge scalar workgroup loads. All or nothing per kernel, so a staged
+    // block never needs two layouts.
+    l.vec_staging = !l.rows_mode && !l.tensor && l.uses_staging;
     // A block a vec4 copy can stage: f32, or half in the C-family spellings, converted as it's read.
     auto vec_block = [&](const Node& n) {
         return (n.type == Type::f32 || (cl && n.type == Type::f16)) && g.params[n.param].type == n.type && n.d < 0;
@@ -712,10 +760,11 @@ constexpr Layout plan_layout(const Graph& g, bool cl) {
     l.staged.assign(g.nodes.size(), Staged::scalar);
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         if (g.nodes[i].op == Op::load_block && l.vec_staging) l.staged[i] = Staged::vec_rows;
+        if (g.nodes[i].op == Op::load_block && (l.tensor || l.tensor_rows)) l.staged[i] = Staged::tensor;
     }
     // Rows mode: per block, when every reader is a dot that can use it. q . kᵀ (B in memory order, A row-major) becomes
     // dot(a4, b4) along k; p . v (B row-major, 4k columns per thread) loads B's columns as vec4s.
-    if (l.rows_mode) {
+    if (l.rows_mode && !l.tensor_rows) {
         for (std::size_t i = 0; i < g.nodes.size(); ++i) {
             const Node& n = g.nodes[i];
             if (n.op != Op::load_block || !vec_block(n)) {
@@ -763,7 +812,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     const bool cu = dialect == Dialect::cuda;
     check_supported(g, dialect);
     const int threads = g.threads;
-    const Layout plan = plan_layout(g, cl);
+    const Layout plan = plan_layout(g, dialect);
     const bool rows_mode = plan.rows_mode, vec_staging = plan.vec_staging, uses_staging = plan.uses_staging;
     const int rows_g = plan.rows_g;
     const std::vector<Staged>& staged = plan.staged;
@@ -797,6 +846,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     const detail::StageInfo stages = detail::scan_stages(g);
 
     bool uses_scratch = false;     // rows-mode row reductions combine through plgpu_scratch
+    bool uses_pair = false;        // CUDA: two halves packed into a word
     bool uses_round_half = false;  // a cast to half: OpenCL C needs the plgpu_round_half helper
     bool uses_row_sum = false, uses_row_max = false;
     auto indent = [&] { body.append_spaces(static_cast<std::size_t>(2 * depth)); };
@@ -1034,6 +1084,22 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         if (index >= 0) body.append_uint(static_cast<unsigned>(index));
         body += " = ";
     };
+    // Append text and numbers in order; line() as an indented line of its own.
+    auto add = [&](auto... parts) {
+        auto one = [&](auto part) {
+            if constexpr (std::is_integral_v<decltype(part)>) {
+                body.append_uint(static_cast<unsigned>(part));
+            } else {
+                body += part;
+            }
+        };
+        (one(parts), ...);
+    };
+    auto line = [&](auto... parts) {
+        indent();
+        add(parts...);
+        body += '\n';
+    };
     // Component c of a vec4 value: `[c]` (WGSL), `.x` .. `.w` (OpenCL C vectors take no subscripts, §6.1.7).
     auto put_component = [&](int c) {
         if (cl) {
@@ -1084,7 +1150,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     };
     // `x & c` is a constant per element, (e % V) & c, when x is a contiguous tile (element e holds offset +
     // position(e)) whose offset is a multiple of m = min(V, offset_div) and c < m: the blocked position (tid + T * (e /
-    // V)) * V + e % V has the same low bits as e % V. naga doesn't fold it (the WebGPU q4 GEMV's nibble parity: 14%).
+    // V)) * V + e % V has the same low bits as e % V. naga doesn't fold it (the q4 GEMV's nibble parity).
     // Returns c, or -1.
     auto constant_residue = [&](int x, int k) -> long long {
         if (affine.empty() || affine[static_cast<std::size_t>(x)].kind != 1 || g.nodes[k].op != Op::constant) return -1;
@@ -1189,11 +1255,54 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         }
     };
 
+    // CUDA: four consecutive 32-bit elements of `buf` in one 16-byte load, `const <type> plgpu_v = *(const
+    // <type>*)&buf[` up to the index. Each thread's chunk is several values long, so one scalar load of a warp would
+    // touch a cache line per 4 threads. The index must be a multiple of the width.
+    auto open_wide_load = [&](std::string_view type, std::string_view buf) {
+        body += "const ";
+        body += type;
+        body += " plgpu_v = *(const ";
+        body += type;
+        body += "*)&";
+        body += buf;
+        body += '[';
+    };
     // Append node id as spelled for one constant element k.
     auto put_at = [&](int id, unsigned k) {
         open_unrolled(1, 'e', k);
         put(id, true);
         close_elements();
+    };
+    // CUDA: the same for stores, 4 floats or 8 halves at a time. Returns false if that isn't possible: the caller
+    // stores per element.
+    auto emit_wide_store = [&](const Node& n) {
+        const Type type = g.params[n.param].type;
+        const int width = type == Type::f32 ? 4 : type == Type::f16 ? 8 : 0;
+        if (!cu || n.c >= 0 || width == 0 || vec % width != 0) return false;
+        const detail::Affine& a = affine[n.a];
+        if (a.kind != 1 || a.offset_div % width != 0) return false;
+        uses_pair = uses_pair || type == Type::f16;
+        for (unsigned e = 0; e < elements(n.size); e += static_cast<unsigned>(width)) {
+            indent();
+            add(type == Type::f32 ? "*(float4*)&" : "*(uint4*)&", g.params[n.param].name, "[");
+            put_at(n.a, e);
+            body += type == Type::f32 ? "] = make_float4(" : "] = make_uint4(";
+            for (unsigned q = 0; q < 4; ++q) {
+                if (q > 0) body += ", ";
+                if (type == Type::f32) {
+                    put_at(n.b, e + q);
+                    continue;
+                }
+                for (unsigned h = 0; h < 2; ++h) {
+                    body += h == 0 ? "plgpu_pair(__float2half_rn(" : ", __float2half_rn(";
+                    put_at(n.b, e + 2 * q + h);
+                    body += ')';
+                }
+                body += ')';
+            }
+            body += ");\n";
+        }
+        return true;
     };
     // A blocked-layout tile load as whole u32 words per chunk of V positions: narrow types (bf16, int8, uint8, several
     // per word), or any type whose index is constant across the chunk (q4/q8 scales: one value). Returns false if the
@@ -1203,6 +1312,30 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         if (vec <= 1 || n.b >= 0 || n.type == Type::f16) return false;  // half: per element
         const detail::Affine& a = affine[n.a];
         if (a.kind == 0) return false;
+        if (cu && n.type == Type::f32 && a.kind == 1 && vec % 4 == 0 && a.offset_div % 4 == 0) {
+            ref[i] = {.kind = Ref::local, .index = next_local++, .type = n.type, .tile = true};
+            indent();
+            declare_array(static_cast<int>(i), "f32", elements(n.size));
+            body += "  // 4 values per load\n";
+            for (unsigned e = 0; e < elements(n.size); e += 4) {
+                indent();
+                body += "{ ";
+                open_wide_load("float4", g.params[n.param].name);
+                put_at(n.a, e);
+                body += "];";
+                for (unsigned q = 0; q < 4; ++q) {
+                    body += ' ';
+                    put(static_cast<int>(i), false);
+                    body += '[';
+                    body.append_uint(e + q);
+                    body += "] = plgpu_v";
+                    put_component(static_cast<int>(q));
+                    body += ';';
+                }
+                body += " }\n";
+            }
+            return true;
+        }
         if (!is_narrow(n.type) && !(a.kind == 2 && a.div >= vec)) return false;  // 32-bit: only one-value chunks gain
         const long long d = a.kind == 1 ? 1 : a.div;
         const int per_word = n.type == Type::bf16 ? 2 : is_narrow(n.type) ? 4 : 1;
@@ -1226,12 +1359,17 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         body += '\n';
         const unsigned chunks = elements(n.size) / static_cast<unsigned>(vec);
         const unsigned words = values == 1 ? 1 : static_cast<unsigned>(values / per_word);
+        const bool wide = cu && (words == 2 || words == 4) && m % (d * per_word * words) == 0;
         for (unsigned c = 0; c < chunks; ++c) {
             indent();
             body += cl ? "{ const u32 plgpu_i = u32(" : "{ let plgpu_i = u32(";
             put_at(n.a, c * static_cast<unsigned>(vec));
             body += "); ";
-            for (unsigned w = 0; w < words; ++w) {
+            if (wide) {
+                open_wide_load(words == 2 ? "uint2" : "uint4", buf);
+                body += per_word == 2 ? "plgpu_i / 2u]; " : "plgpu_i / 4u]; ";
+            }
+            for (unsigned w = 0; w < words && !wide; ++w) {
                 if (cl) {
                     body += "const ";
                     body += storage_type(n.type);
@@ -1266,6 +1404,11 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                     }
                 };
                 auto word = [&] {
+                    if (wide) {
+                        body += "plgpu_v";
+                        put_component(static_cast<int>(v / per_word));
+                        return;
+                    }
                     body += "plgpu_w";
                     body.append_uint(values == 1 ? 0u : static_cast<unsigned>(v / per_word));
                 };
@@ -1389,18 +1532,15 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
 
     auto declare_block = [&](std::size_t i) {
         const Node& n = g.nodes[i];
-        const detail::TileSplit s = plan.split(n);
-        if (!s.ok) detail::trace_error("plgpu: this 2-D tile can't be split evenly over the program's threads (WGSL)");
+        if (!plan.split(n).ok)
+            detail::trace_error("plgpu: this 2-D tile can't be split evenly over the program's threads (WGSL)");
         // Rows mode: the block is also a rows tile, read by elementwise code as vK[e] (the same element mapping).
         ref[i] = {.kind = Ref::local, .index = next_local++, .type = n.type, .tile = rows_mode};
         indent();
-        declare_array(static_cast<int>(i), "f32", static_cast<unsigned>(s.rows * s.cols));
+        declare_array(static_cast<int>(i), "f32", elements(n.size));
         body += '\n';
     };
-    auto open_block = [&](const Node& n) {
-        const detail::TileSplit s = plan.split(n);
-        open_unrolled(static_cast<unsigned>(s.rows * s.cols), 'f');
-    };
+    auto open_block = [&](const Node& n) { open_unrolled(elements(n.size), 'f'); };
     // `vD[f] = vS[f];` over a register block.
     auto copy_block = [&](int to, int from) {
         indent();
@@ -1414,8 +1554,8 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     };
     auto put_block_origin = [&](const Node& n, bool row) {
         const detail::TileSplit s = plan.split(n);
-        body += row ? "(tid / " : "(tid % ";
-        body.append_uint(static_cast<unsigned>(s.across));
+        body += row ? "(tid / " : plan.tensor ? "(tid / 32u % " : "(tid % ";
+        body.append_uint(static_cast<unsigned>(row && plan.tensor ? 32 * s.across : s.across));
         body += "u) * ";
         body.append_uint(static_cast<unsigned>(row ? s.rows : s.cols));
         body += 'u';
@@ -1441,6 +1581,11 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         body += ");\n";
     };
 
+    // CUDA: whether every 8 halves of a staged block are known to be 16-byte aligned: its column and its row stride are
+    // multiples of 8.
+    const std::vector<long long> divisors =
+        plan.tensor || plan.tensor_rows ? detail::analyze_divisors(g, aligned) : std::vector<long long>();
+    auto whole = [&](const Node& n) { return divisors[n.b] % 8 == 0 && divisors[n.c] % 8 == 0; };
     std::vector<std::size_t> pending_staging;
     auto flush_staging = [&] {
         if (pending_staging.empty()) return;
@@ -1449,9 +1594,24 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         for (std::size_t first = 0; first < pending_staging.size();) {
             std::size_t last = first + 1;
             // One loop per run of blocks with the same number of staged elements (vec4s count as one).
-            auto count = [&](std::size_t id) { return g.nodes[id].size / (staged[id] == Staged::scalar ? 1 : 4); };
+            auto count = [&](std::size_t id) {
+                return g.nodes[id].size / (staged[id] == Staged::scalar ? 1 : staged[id] == Staged::tensor ? 8 : 4);
+            };
             while (last < pending_staging.size() && count(pending_staging[last]) == count(pending_staging[first])) {
                 ++last;
+            }
+            for (std::size_t p = first; p < last; ++p) {
+                const Node& n = g.nodes[pending_staging[p]];
+                if (staged[pending_staging[p]] != Staged::tensor || whole(n)) continue;
+                indent();
+                let("bool", "plgpu_whole", ref[pending_staging[p]].index);
+                body += "plgpu_whole(&";
+                body += g.params[static_cast<std::size_t>(n.param)].name;
+                body += '[';
+                put_as(n.b, "u32", false);
+                body += "], ";
+                put_as(n.c, "u32", false);
+                body += ");\n";
             }
             indent();
             body += cl ? "for (u32 si = tid; si < " : "for (var si = tid; si < ";
@@ -1463,6 +1623,27 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             for (std::size_t p = first; p < last; ++p) {
                 const std::size_t id = pending_staging[p];
                 const Node& n = g.nodes[id];
+                if (staged[id] == Staged::tensor) {
+                    // Step si copies 8 halves along k: memory row a + si / (K/8), columns b + 8 (si % (K/8)) .. + 7.
+                    const int k = n.imm_i != 0 ? n.size / n.cols : n.cols;
+                    indent();
+                    body += "plgpu_copy8(&";
+                    put(static_cast<int>(id), false);
+                    add("[(si % ", k / 8, "u * ", n.size / k, "u + si / ", k / 8, "u) * 8u], &",
+                        g.params[static_cast<std::size_t>(n.param)].name, "[(");
+                    put_as(n.a, "u32", false);
+                    add(" + si / ", k / 8, "u) * ");
+                    put_as(n.c, "u32", false);
+                    body += " + ";
+                    put_as(n.b, "u32", false);
+                    add(" + si % ", k / 8, "u * 8u], ");
+                    if (whole(n)) {
+                        body += "true);\n";
+                    } else {
+                        add("plgpu_whole", ref[id].index, ");\n");
+                    }
+                    continue;
+                }
                 if (staged[id] == Staged::vec_memory) {
                     // Vector si: memory row a + si / (R/4), columns b + 4 (si % (R/4)) .. + 3; padded row stride.
                     const unsigned q = static_cast<unsigned>(n.size / n.cols / 4);
@@ -1587,13 +1768,14 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
 
     const std::vector<bool> skip = host_only(g);  // require nodes and what only they use
 
-    // OpenCL has no subgroups, so every reduction is a round trip through local memory with barriers. A scalar carry
-    // that each step only adds a tile's sum to (c = c + sum(x), read nowhere else in the loop) keeps a per-thread
-    // partial instead, in the sum node's variable, and is reduced once after the loop. Float sums are reassociated.
+    // OpenCL has no subgroups, so every reduction is a round trip through local memory with barriers; CUDA's shuffles
+    // are cheaper, but not free. A scalar carry that each step only adds a tile's sum to (c
+    // = c + sum(x), read nowhere else in the loop) keeps a per-thread partial instead, in the sum node's variable, and
+    // is reduced once after the loop. Float sums are reassociated.
     std::vector<int> deferred_sum(g.nodes.size(), -1);   // carry -> its sum node
     std::vector<int> deferred_loop(g.nodes.size(), -1);  // carry -> its loop_begin
     std::vector<bool> deferred(g.nodes.size(), false);   // a deferred sum, or the add and yield it replaces
-    if (cl && !cu) {
+    if (cl) {
         std::vector<int> uses(g.nodes.size(), 0), loop_of(g.nodes.size(), -1), open;
         for (std::size_t i = 0; i < g.nodes.size(); ++i) {
             const Node& n = g.nodes[i];
@@ -1618,6 +1800,8 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             if (carry.op != Op::carry || carry.size != 0 || sum.op != Op::add || sum.size != 0) continue;
             const int s = sum.a == c ? sum.b : sum.b == c ? sum.a : -1;
             if (s < 0 || g.nodes[static_cast<std::size_t>(s)].op != Op::reduce_sum) continue;
+            if (loop_of[static_cast<std::size_t>(s)] != begin)
+                continue;  // a sum from before the loop is added as it is
             if (uses[static_cast<std::size_t>(s)] != 1 || uses[static_cast<std::size_t>(add)] != 1) continue;
             // Inside the loop (nested loops included), the carry is read only by the add and its own yield.
             bool alone = true;
@@ -1697,6 +1881,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 if (is_narrow(g.params[n.param].type)) {
                     detail::trace_error("plgpu: the WGSL backend can't store to 8- or 16-bit buffers");
                 }
+                if (tile && emit_wide_store(n)) break;
                 write_elements(n, tile, [&] {
                     put_store(
                         n.param, [&] { put(n.a, tile); },
@@ -1838,7 +2023,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 const int ty = type_index(n.type);
                 if (deferred[i]) {
                     // This step's sum in its own local, then one add to the partial declared with the carry: adding
-                    // the elements straight into the partial chains every add through the loop (measured slower).
+                    // the elements straight into the partial chains every add through the loop.
                     const Ref partial = ref[i];
                     define(i, /*mutable_scalar=*/true);
                     body += kIdentityCl[kind][ty];
@@ -2467,12 +2652,15 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 ref[i] = {.kind = Ref::local, .index = next_local++, .type = n.type};
                 const Staged layout = staged[i];
                 const unsigned q = static_cast<unsigned>(n.size / n.cols / 4);  // vec_memory: vec4s per column
-                workgroup_bytes += layout == Staged::scalar     ? n.size * 4
+                workgroup_bytes += layout == Staged::tensor     ? n.size * 2
+                                   : layout == Staged::scalar   ? n.size * 4
                                    : layout == Staged::vec_rows ? n.size * 4
                                                                 : n.cols * static_cast<int>(q + 1) * 16;
-                const bool scalar = layout == Staged::scalar;
+                const bool scalar = layout == Staged::scalar || layout == Staged::tensor;
                 declare_workgroup(ref[i].index, scalar ? value_type(n.type) : std::string_view("vec4<f32>"),
-                                  scalar ? value_type(n.type) : std::string_view("float4"),
+                                  layout == Staged::tensor ? std::string_view("__align__(16) __half")
+                                  : scalar                 ? value_type(n.type)
+                                                           : std::string_view("float4"),
                                   scalar                       ? static_cast<unsigned>(n.size)
                                   : layout == Staged::vec_rows ? static_cast<unsigned>(n.size / 4)
                                                                : static_cast<unsigned>(n.cols) * (q + 1));
@@ -2480,7 +2668,9 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 module_vars.append_uint(static_cast<unsigned>(n.size / n.cols));
                 module_vars += 'x';
                 module_vars.append_uint(static_cast<unsigned>(n.cols));
-                module_vars += layout == Staged::scalar     ? " block (row-major)\n"
+                module_vars += layout == Staged::scalar   ? " block (row-major)\n"
+                               : layout == Staged::tensor ? (n.imm_i != 0 ? " block (its transpose in strips 8 wide)\n"
+                                                                          : " block (in strips 8 wide)\n")
                                : layout == Staged::vec_rows ? " block (row-major, 4 elements per vec4)\n"
                                                             : " block in memory order (column c at c * ";
                 if (layout == Staged::vec_memory) {
@@ -2501,26 +2691,34 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                     if (!rows_mode)
                         detail::trace_error("plgpu: a WGSL dot operand must be a load_block (or a rows tile)");
                     operand_local[k] = next_local++;
-                    declare_workgroup(operand_local[k], "f32", "f32", static_cast<unsigned>(on.size));
+                    declare_workgroup(operand_local[k], "f32", plan.tensor_rows ? "__align__(16) __half" : "f32",
+                                      static_cast<unsigned>(on.size));
                     module_vars += "  // a rows tile, staged for dot\n";
-                    workgroup_bytes += on.size * 4;
+                    workgroup_bytes += on.size * (plan.tensor_rows ? 2 : 4);
                     if (staged_read) barrier();
                     uses_tid = true;
                     indent();
                     open_elements(on.size);
                     body += 'v';
                     body.append_uint(static_cast<unsigned>(operand_local[k]));
-                    body += "[((tid / ";
-                    body.append_uint(static_cast<unsigned>(rows_g));
-                    body += "u) * ";
-                    body.append_uint(static_cast<unsigned>(on.cols));
-                    body += "u + (tid % ";
-                    body.append_uint(static_cast<unsigned>(rows_g));
-                    body += "u) * ";
-                    body.append_uint(static_cast<unsigned>(on.cols / rows_g));
-                    body += "u + 1u * e)] = ";
+                    if (plan.tensor_rows) {  // strips 8 wide, like a staged block
+                        const int cells = on.cols / rows_g;
+                        add("[(((tid % ", rows_g, "u) * ", cells, "u + 1u * e) / 8u * ", on.size / on.cols,
+                            "u + tid / ", rows_g, "u) * 8u + ((tid % ", rows_g, "u) * ", cells, "u + 1u * e) % 8u] = ");
+                    } else {
+                        body += "[((tid / ";
+                        body.append_uint(static_cast<unsigned>(rows_g));
+                        body += "u) * ";
+                        body.append_uint(static_cast<unsigned>(on.cols));
+                        body += "u + (tid % ";
+                        body.append_uint(static_cast<unsigned>(rows_g));
+                        body += "u) * ";
+                        body.append_uint(static_cast<unsigned>(on.cols / rows_g));
+                        body += "u + 1u * e)] = ";
+                    }
+                    if (plan.tensor_rows) body += "__float2half_rn(";
                     put(o, true);
-                    body += ';';
+                    body += plan.tensor_rows ? ");" : ";";
                     close_elements();
                     body += '\n';
                     staged_written = true;
@@ -2533,24 +2731,137 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         put(k == 0 ? n.a : n.b, false);
                     }
                 };
-                if (staged_written) barrier();
+                if (staged_written || (plan.tensor_rows && staged_read)) barrier();
                 staged_read = true;
                 const Node& a = g.nodes[n.a];
+                if (plan.tensor_rows) {
+                    // Fragments of 16 rows x 8 columns, numbered along the rows, go to the warps in turn. Each lane
+                    // writes its 4 values to a shared array; after a barrier every thread reads its rows tile from it.
+                    const int result = next_local++, across = n.cols / 8, cells = n.cols / rows_g;
+                    const bool b_rows = g.nodes[n.b].imm_i == 0;  // B row-major: k runs down the block
+                    declare_workgroup(result, "f32", "f32", static_cast<unsigned>(n.size));
+                    module_vars += "  // a dot's result, row-major\n";
+                    workgroup_bytes += n.size * 4;
+                    uses_tid = true;
+                    line("for (u32 plgpu_f = tid / 32u; plgpu_f < ", n.size / 128, "u; plgpu_f += ", threads / 32,
+                         "u) {");
+                    ++depth;
+                    line("const u32 plgpu_r = plgpu_f / ", across, "u * 16u + tid % 32u / 4u, plgpu_c = plgpu_f % ",
+                         across, "u * 8u;");
+                    line("f32 plgpu_x[4] = {0.0f, 0.0f, 0.0f, 0.0f};");
+                    line("#pragma unroll");
+                    line("for (u32 kk = 0u; kk < ", a.cols, "u; kk += 8u) {");
+                    ++depth;
+                    line("const u32 plgpu_k = tid % 4u * 2u;");
+                    indent();
+                    body += "plgpu_mma(plgpu_x";
+                    for (int half = 0; half < 2; ++half) {
+                        body += ", *(const u32*)&";
+                        put_operand(0);
+                        add("[kk * ", a.size / a.cols, half == 0 ? "u + plgpu_r * 8u" : "u + (plgpu_r + 8u) * 8u",
+                            " + plgpu_k]");
+                    }
+                    if (b_rows) {
+                        body += ", plgpu_pair(";
+                        for (int half = 0; half < 2; ++half) {
+                            if (half == 1) body += ", ";
+                            put_operand(1);
+                            add("[plgpu_c * ", a.cols, "u + (kk + plgpu_k", half == 0 ? "" : " + 1u",
+                                ") * 8u + tid % 32u / 4u]");
+                        }
+                        body += "));\n";
+                        uses_pair = true;
+                    } else {
+                        body += ", *(const u32*)&";
+                        put_operand(1);
+                        add("[kk * ", n.cols, "u + (plgpu_c + tid % 32u / 4u) * 8u + plgpu_k]);\n");
+                    }
+                    close_brace();
+                    for (int e = 0; e < 4; ++e) {
+                        line("v", result, e < 2 ? "[plgpu_r * " : "[(plgpu_r + 8u) * ", n.cols,
+                             "u + plgpu_c + tid % 4u * 2u + ", e % 2, "u] = plgpu_x[", e, "];");
+                    }
+                    close_brace();
+                    barrier();
+                    staged_read = true;
+                    declare_block(i);
+                    indent();
+                    open_block(n);
+                    put(static_cast<int>(i), false);
+                    body += "[f] = ";
+                    put(n.c, false);
+                    add("[f] + v", result, "[((tid / ", rows_g, "u) * ", n.cols, "u + (tid % ", rows_g, "u) * ", cells,
+                        "u + 1u * f)];");
+                    close_elements();
+                    body += '\n';
+                    break;
+                }
                 const detail::TileSplit s = plan.split(n);
                 declare_block(i);
                 copy_block(static_cast<int>(i), n.c);
+                if (plan.tensor) {
+                    // Each lane loads two halves (its 2 k values) of each of its rows of A, 8 apart, and columns of B,
+                    // then one instruction per 16x8 fragment adds to the lane's 4 values of it.
+                    auto put_pairs = [&](bool row, int count) {
+                        for (int q = 0; q < count; ++q) {
+                            indent();
+                            let("u32", row ? "plgpu_a" : "plgpu_b", q);
+                            body += "*(const u32*)&";
+                            put_operand(row ? 0 : 1);
+                            body += "[(";
+                            put_block_origin(n, row);
+                            add(" + ", 8 * q, "u + tid % 32u / 4u) * 8u + kk * ", row ? a.size / a.cols : n.cols,
+                                "u + tid % 4u * 2u];\n");
+                        }
+                    };
+                    line("#pragma unroll");
+                    line("for (u32 kk = 0u; kk < ", a.cols, "u; kk += 8u) {");
+                    ++depth;
+                    put_pairs(true, s.rows / 8);
+                    put_pairs(false, s.cols / 8);
+                    for (int f = 0; f < s.rows * s.cols / 128; ++f) {
+                        const int fr = f / (s.cols / 8), fc = f % (s.cols / 8);
+                        indent();
+                        body += "plgpu_mma(&";
+                        put(static_cast<int>(i), false);
+                        add("[", 4 * f, "], plgpu_a", 2 * fr, ", plgpu_a", 2 * fr + 1, ", plgpu_b", fc, ");\n");
+                    }
+                    close_brace();
+                    break;
+                }
                 indent();
                 body += cl ? "for (u32 kk = 0u; kk < " : "for (var kk = 0u; kk < ";
                 body.append_uint(static_cast<unsigned>(a.cols));
                 const Staged ka = staged[static_cast<std::size_t>(n.a)], kb = staged[static_cast<std::size_t>(n.b)];
                 const bool memory_dot = rows_mode && kb == Staged::vec_memory;  // q . kᵀ: dot(a4, b4) along k
                 const bool column_dot = rows_mode && kb == Staged::vec_rows;    // p . v: B's columns as vec4s
-                body += vec_staging || memory_dot ? "u; kk += 4u) {\n" : "u; kk++) {\n";
+                // Rows-mode loops are partly unrolled: naga gives every loop a hidden iteration limit, and Metal's
+                // compiler doesn't unroll past it. One pass of the column loop loads about 40 values at most: more
+                // is slower again.
+                const int step = vec_staging || memory_dot ? 4 : 1;
+                int unroll = memory_dot ? 8 : column_dot ? 40 / (s.cols + 1) : 1;
+                unroll = unroll >= 8 ? 8 : unroll >= 4 ? 4 : unroll >= 2 ? 2 : 1;
+                while (a.cols / step % unroll != 0) unroll /= 2;
+                if (step * unroll == 1) {
+                    body += "u; kk++) {\n";
+                } else {
+                    body += "u; kk += ";
+                    body.append_uint(static_cast<unsigned>(step * unroll));
+                    body += "u) {\n";
+                }
                 ++depth;
                 if (memory_dot) {
                     // Per score column fc, the thread's A row and B column, 4 k values per dot().
                     const unsigned q = static_cast<unsigned>(a.cols / 4);
-                    for (int fc = 0; fc < s.cols; ++fc) {
+                    for (int c = 0; c < unroll * s.cols; ++c) {
+                        const int fc = c % s.cols;
+                        auto put_k = [&] {
+                            body += "u + kk / 4u";
+                            if (c < s.cols) return;
+                            body += " + ";
+                            body.append_uint(static_cast<unsigned>(c / s.cols));
+                            body += 'u';
+                        };
                         indent();
                         put(static_cast<int>(i), false);
                         body += '[';
@@ -2561,7 +2872,8 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         put_block_origin(n, true);
                         body += " * ";
                         body.append_uint(q);
-                        body += "u + kk / 4u], ";
+                        put_k();
+                        body += "], ";
                         put_operand(1);
                         body += "[(";
                         put_block_origin(n, false);
@@ -2569,7 +2881,8 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         body.append_uint(static_cast<unsigned>(fc));
                         body += "u) * ";
                         body.append_uint(q + 1);
-                        body += "u + kk / 4u]);\n";
+                        put_k();
+                        body += "]);\n";
                     }
                     close_brace();
                     break;
@@ -2577,53 +2890,80 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 if (column_dot) {
                     // A's element (row, kk) (a scalar array, or a component of a vec4 one) times the thread's E columns
                     // of B's row kk, loaded as E / 4 vec4s.
-                    indent();
-                    if (cl) {  // a vec4 array's element (row, kk) through its scalar view: C has no runtime vector
-                               // index
-                        body += "const f32 plgpu_a0 = ";
-                        if (ka == Staged::vec_rows) body += cu ? "((const f32*)" : "((__local const f32*)";
-                        put_operand(0);
-                        if (ka == Staged::vec_rows) body += ')';
-                        body += '[';
-                        put_block_origin(n, true);
-                        body += " * ";
-                        body.append_uint(static_cast<unsigned>(a.cols));
-                        body += "u + kk];\n";
-                    } else {
-                        body += "let plgpu_a0 = ";
-                        put_operand(0);
-                        body += "[";
-                        if (ka == Staged::vec_rows) body += '(';
-                        put_block_origin(n, true);
-                        body += " * ";
-                        body.append_uint(static_cast<unsigned>(a.cols));
-                        body += "u + kk";
-                        body += ka == Staged::vec_rows ? ") / 4u][kk % 4u];\n" : "];\n";
-                    }
-                    for (int qd = 0; qd < s.cols / 4; ++qd) {
+                    for (int c = 0; c < unroll; ++c) {
+                        auto put_k = [&] {
+                            if (c == 0) {
+                                body += "kk";
+                                return;
+                            }
+                            body += "(kk + ";
+                            body.append_uint(static_cast<unsigned>(c));
+                            body += "u)";
+                        };
+                        if (unroll > 1) {
+                            indent();
+                            body += "{\n";
+                            ++depth;
+                        }
                         indent();
-                        let("float4", "plgpu_b", qd);
-                        put_operand(1);
-                        body += "[(kk * ";
-                        body.append_uint(static_cast<unsigned>(n.cols));
-                        body += "u + ";
-                        put_block_origin(n, false);
-                        body += " + ";
-                        body.append_uint(static_cast<unsigned>(4 * qd));
-                        body += "u) / 4u];\n";
+                        if (cl) {  // a vec4 array's element (row, kk) through its scalar view: C has no runtime vector
+                                   // index
+                            body += "const f32 plgpu_a0 = ";
+                            if (ka == Staged::vec_rows) body += cu ? "((const f32*)" : "((__local const f32*)";
+                            put_operand(0);
+                            if (ka == Staged::vec_rows) body += ')';
+                            body += '[';
+                            put_block_origin(n, true);
+                            body += " * ";
+                            body.append_uint(static_cast<unsigned>(a.cols));
+                            body += "u + ";
+                            put_k();
+                            body += "];\n";
+                        } else {
+                            body += "let plgpu_a0 = ";
+                            put_operand(0);
+                            body += "[";
+                            if (ka == Staged::vec_rows) body += '(';
+                            put_block_origin(n, true);
+                            body += " * ";
+                            body.append_uint(static_cast<unsigned>(a.cols));
+                            body += "u + ";
+                            put_k();
+                            if (ka == Staged::vec_rows) {
+                                body += ") / 4u][";
+                                put_k();
+                                body += " % 4u";
+                            }
+                            body += "];\n";
+                        }
+                        for (int qd = 0; qd < s.cols / 4; ++qd) {
+                            indent();
+                            let("float4", "plgpu_b", qd);
+                            put_operand(1);
+                            body += "[(";
+                            put_k();
+                            body += " * ";
+                            body.append_uint(static_cast<unsigned>(n.cols));
+                            body += "u + ";
+                            put_block_origin(n, false);
+                            body += " + ";
+                            body.append_uint(static_cast<unsigned>(4 * qd));
+                            body += "u) / 4u];\n";
+                        }
+                        indent();
+                        for (int fc = 0; fc < s.cols; ++fc) {
+                            if (fc > 0) body += ' ';
+                            put(static_cast<int>(i), false);
+                            body += '[';
+                            body.append_uint(static_cast<unsigned>(fc));
+                            body += "] += plgpu_a0 * plgpu_b";
+                            body.append_uint(static_cast<unsigned>(fc / 4));
+                            put_component(fc % 4);
+                            body += ';';
+                        }
+                        body += '\n';
+                        if (unroll > 1) close_brace();
                     }
-                    indent();
-                    for (int fc = 0; fc < s.cols; ++fc) {
-                        if (fc > 0) body += ' ';
-                        put(static_cast<int>(i), false);
-                        body += '[';
-                        body.append_uint(static_cast<unsigned>(fc));
-                        body += "] += plgpu_a0 * plgpu_b";
-                        body.append_uint(static_cast<unsigned>(fc / 4));
-                        put_component(fc % 4);
-                        body += ';';
-                    }
-                    body += '\n';
                     close_brace();
                     break;
                 }
@@ -2736,9 +3076,15 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             case Op::store_block: {
                 const Node& t = g.nodes[n.d];
                 const detail::TileSplit s = plan.split(t);
-                for (int fr = 0; fr < s.rows; ++fr) {
+                // Tensor cores: a line per fragment, the lane's 4 values: rows l / 4 and l / 4 + 8, columns 2 (l % 4)
+                // and + 1.
+                const int lines = plan.tensor ? s.rows * s.cols / 128 : s.rows, values = plan.tensor ? 4 : s.cols;
+                for (int fr = 0; fr < lines; ++fr) {
                     indent();
-                    for (int fc = 0; fc < s.cols; ++fc) {
+                    for (int fc = 0; fc < values; ++fc) {
+                        const int across = s.cols / 8;  // fragments
+                        const int row = plan.tensor ? fr / across * 16 + fc / 2 * 8 : fr;
+                        const int col = plan.tensor ? fr % across * 8 + fc % 2 : fc;
                         if (fc > 0) body += ' ';
                         put_store(
                             n.param,
@@ -2748,21 +3094,21 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                                 body += " + ";
                                 put_block_origin(t, true);
                                 body += " + ";
-                                body.append_uint(static_cast<unsigned>(fr));
-                                body += "u) * ";
+                                body.append_uint(static_cast<unsigned>(row));
+                                body += plan.tensor ? "u + tid % 32u / 4u) * " : "u) * ";
                                 put_as(n.c, "u32", false);
                                 body += " + ";
                                 put_as(n.b, "u32", false);
                                 body += " + ";
                                 put_block_origin(t, false);
                                 body += " + ";
-                                body.append_uint(static_cast<unsigned>(fc));
-                                body += 'u';
+                                body.append_uint(static_cast<unsigned>(col));
+                                body += plan.tensor ? "u + tid % 4u * 2u" : "u";
                             },
                             [&] {
                                 put(n.d, false);
                                 body += '[';
-                                body.append_uint(static_cast<unsigned>(fr * s.cols + fc));
+                                body.append_uint(static_cast<unsigned>(fr * values + fc));
                                 body += ']';
                             });
                     }
@@ -3060,8 +3406,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         out += "// Generated by plgpu from ";
         out += source;
         out += ". Edit the C++ kernel, not this file.\n";
-        out += cu ? "// CUDA C++: checked by clang (PTX) and a CPU emulator, untested on NVIDIA hardware."
-                  : "// OpenCL C 1.2.";
+        out += cu ? "// CUDA C++." : "// OpenCL C 1.2.";
         if (threads > 0) {
             out += cu ? " Program kernel: one block of " : " Program kernel: one work-group of ";
             out.append_uint(static_cast<unsigned>(threads));
@@ -3084,6 +3429,39 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 "__device__ __forceinline__ u32 as_uint(i32 x) { return u32(x); }\n"
                 "__device__ __forceinline__ f32 dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + "
                 "a.w * b.w; }\n";
+            if (plan.tensor || plan.tensor_rows) {
+                out +=
+                    "#if __CUDA_ARCH__ < 750\n"
+                    "#error \"plgpu: this kernel uses tensor cores (mma.sync m16n8k8), which need compute capability 7.5\"\n"
+                    "#endif\n"
+                    "// c += a b on the warp's tensor cores, a 16x8 and b 8x8 halves, c 16x8. Lane l has k values 2 (l % 4) and "
+                    "+ 1\n"
+                    "// of a's rows l / 4 and l / 4 + 8 and of b's column l / 4, and columns 2 (l % 4) and + 1 of c's two rows\n"
+                    "// (PTX ISA, \"mma.sync\").\n"
+                    "__device__ __forceinline__ void plgpu_mma(f32* c, u32 a0, u32 a1, u32 b) {\n"
+                    "  asm volatile(\"mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, "
+                    "{%0, %1, %2, %3};\"\n"
+                    "               : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3]) : \"r\"(a0), \"r\"(a1), "
+                    "\"r\"(b));\n"
+                    "}\n"
+                    "// 8 halves into shared memory, as one 16-byte load if the block's addresses allow it (plgpu_whole).\n"
+                    "__device__ __forceinline__ bool plgpu_whole(const __half* first, u32 row) {\n"
+                    "  return ((unsigned long long)first | (2u * row)) % 16u == 0u;\n"
+                    "}\n"
+                    "__device__ __forceinline__ void plgpu_copy8(__half* to, const __half* from, bool whole) {\n"
+                    "  if (whole) {\n"
+                    "    *(uint4*)to = *(const uint4*)from;\n"
+                    "  } else {\n"
+                    "    for (u32 e = 0u; e < 8u; ++e) { to[e] = from[e]; }\n"
+                    "  }\n"
+                    "}\n";
+            }
+            if (uses_pair) {
+                out +=
+                    "__device__ __forceinline__ u32 plgpu_pair(const __half& lo, const __half& hi) {\n"
+                    "  return u32(*(const unsigned short*)&lo) | (u32(*(const unsigned short*)&hi) << 16u);\n"
+                    "}\n";
+            }
         } else {
             out +=
                 "\n// The emitter is shared with WGSL: WGSL's scalar type names, and u32(x) for conversions.\n"
@@ -3194,9 +3572,8 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             out += "const u32 plgpu_count";
         }
         out += ") {\n";
-        // No 65535-groups limit in OpenCL, so no folded grid: the builtins directly. (WGSL's fold formula measured 10%
-        // slower here on silu_mul.)
-        // CUDA: no folded grid either (gridDim.x allows 2^31 - 1 blocks).
+        // No 65535-groups limit in OpenCL, nor in CUDA (gridDim.x allows 2^31 - 1 blocks), so no folded grid: the
+        // builtins directly.
         const std::string_view shared = cu ? "  __shared__ " : "  __local ";
         if (uses_gid) {
             if (cu) {

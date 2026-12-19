@@ -6,15 +6,14 @@
 //      the source must be valid CUDA;
 //   2. compiles the same text as host C++ (PLGPU_CUDA_EMU_CXX) with tests/cuda_emu/device.hpp force-included, as a
 //      shared library with a launcher, and dlopens it.
-// Dispatches run synchronously on the CPU. Test infrastructure, not part of the library: a real CUDA runtime (driver
-// API + NVRTC) would have this shape, with cuLaunchKernel in place of the launcher.
+// Dispatches run synchronously on the CPU. Test infrastructure, not part of the library: the runtime for NVIDIA GPUs is
+// <plgpu/cuda_runtime.hpp>.
 #pragma once
 #include <dlfcn.h>
 #include <unistd.h>  // mkdtemp
 #include <plgpu/detail/runtime.hpp>
 
 #include <array>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,11 +50,20 @@ private:
     LaunchFn launch_ = nullptr, aligned_launch_ = nullptr;
 };
 
-struct DispatchTiming {
-    double seconds;  // wall clock on the CPU: meaningless as GPU time
-};
+using DispatchTiming = plgpu::detail::WallClockTiming;  // the CPU's time: says nothing about a GPU
 
 namespace detail {
+// The host compiler can't take PTX: the one instruction plgpu writes as inline assembly becomes a call to its
+// emulation. Any other assembly stays, and is rejected.
+inline std::string replace_assembly(std::string source) {
+    constexpr std::string_view kMma =
+        "asm volatile(\"mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, "
+        "{%0, %1, %2, %3};\"";
+    if (const std::size_t at = source.find(kMma); at != source.npos) {
+        source.replace(at, source.find(");", at) - at, "plgpu_emu::mma(c, a0, a1, b");
+    }
+    return source;
+}
 inline std::string read_file(const std::string& path) {
     std::ifstream f(path);
     std::stringstream s;
@@ -66,9 +74,7 @@ inline std::string read_file(const std::string& path) {
 
 class Device {
 public:
-    struct Groups {
-        std::size_t x = 1, y = 1, z = 1;
-    };
+    using Groups = plgpu::detail::Groups;
 
     static std::expected<Device, std::string> create() {
         const char* tmp = std::getenv("TMPDIR");
@@ -132,65 +138,35 @@ public:
         return plgpu::detail::run_repeated(batch(), kernel, args, groups, repeat);
     }
 
-    // Dispatches run as they're added (in order, as on a GPU queue); commit/wait only report the time.
-    class Batch {
-    public:
-        using Groups = Device::Groups;
-        template <auto K>
-        std::expected<void, std::string> dispatch(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
-                                                  std::size_t count) {
-            const std::size_t blocks = std::max<std::size_t>(plgpu::detail::groups_for<K>(count), 1);
-            return run_kernel(kernel, args, {blocks, 1, 1}, static_cast<unsigned>(count));
-        }
-        template <auto K>
-            requires(plgpu::detail::kernel_traits<decltype(K)>::threads > 0)
-        std::expected<void, std::string> dispatch(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
-                                                  Groups groups) {
-            return run_kernel(kernel, args, groups, static_cast<unsigned>(groups.x));
-        }
-        class InFlight {
-        public:
-            std::expected<DispatchTiming, std::string> wait() {
-                return DispatchTiming{std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count()};
-            }
-
-        private:
-            friend class Batch;
-            explicit InFlight(std::chrono::steady_clock::time_point t0) : t0_(t0) {}
-            std::chrono::steady_clock::time_point t0_;
-        };
-        InFlight commit() { return InFlight(t0_); }
-        std::expected<DispatchTiming, std::string> run() { return commit().wait(); }
-
-    private:
-        friend class Device;
-        Batch() : t0_(std::chrono::steady_clock::now()) {}
-
-        template <auto K>
-        std::expected<void, std::string> run_kernel(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
-                                                    Groups groups, unsigned count) {
-            const bool aligned = kernel.aligned_launch_ && plgpu::detail::fits_aligned<K>(args);
-            std::array<void*, plgpu::used_params<K>().size()> pointers;  // a buffer parameter's value: its pointer
-            std::vector<void*> params;                                   // what each parameter's value is read from
-            auto bound = plgpu::detail::bind_arguments<K>(args, [&](const plgpu::HostBinding& h) {
-                void*& pointer = pointers[params.size()];
-                pointer = h.buffer;
-                params.push_back(h.bytes ? const_cast<void*>(h.bytes) : &pointer);
-            });
-            if (!bound) return bound;
-            if constexpr (plgpu::needs_count<K>()) params.push_back(&count);
-            const unsigned grid[] = {static_cast<unsigned>(groups.x), static_cast<unsigned>(groups.y),
-                                     static_cast<unsigned>(groups.z)};
-            (aligned ? kernel.aligned_launch_ : kernel.launch_)(params.data(), grid,
-                                                                static_cast<unsigned>(plgpu::detail::kGroupThreads<K>));
-            return {};
-        }
-        std::chrono::steady_clock::time_point t0_;
-    };
-    Batch batch() const { return Batch(); }
+    using Batch = plgpu::detail::QueueBatch<Device>;
+    Batch batch() const { return Batch(*this); }
 
 private:
     explicit Device(std::string dir) : dir_(std::move(dir)) {}
+
+    friend Batch;
+    // Runs the kernel here and now, so there's nothing to flush or wait for.
+    template <auto K>
+    std::expected<void, std::string> launch(const Kernel<K>& kernel, const plgpu::args_of<K>& args, Groups groups,
+                                            unsigned count) const {
+        const bool aligned = kernel.aligned_launch_ && plgpu::detail::fits_aligned<K>(args);
+        std::array<void*, plgpu::used_params<K>().size()> pointers;  // a buffer parameter's value: its pointer
+        std::vector<void*> params;                                   // what each parameter's value is read from
+        auto bound = plgpu::detail::bind_arguments<K>(args, [&](const plgpu::HostBinding& h) {
+            void*& pointer = pointers[params.size()];
+            pointer = h.buffer;
+            params.push_back(h.bytes ? const_cast<void*>(h.bytes) : &pointer);
+        });
+        if (!bound) return bound;
+        if constexpr (plgpu::needs_count<K>()) params.push_back(&count);
+        const unsigned grid[] = {static_cast<unsigned>(groups.x), static_cast<unsigned>(groups.y),
+                                 static_cast<unsigned>(groups.z)};
+        (aligned ? kernel.aligned_launch_ : kernel.launch_)(params.data(), grid,
+                                                            static_cast<unsigned>(plgpu::detail::kGroupThreads<K>));
+        return {};
+    }
+    void flush() const {}
+    std::expected<void, std::string> finish() const { return {}; }
 
     std::expected<void, std::string> build(std::string_view source, const std::string& name,
                                            std::shared_ptr<void>& library, LaunchFn& launch) const {
@@ -202,8 +178,8 @@ private:
         const std::string base = dir_ + "/" + name + "_" + std::to_string(++*counter_);
         {
             std::ofstream(base + ".cu") << source;
-            std::ofstream(base + "_cpu.cpp") << "#include \"" << base << ".cu\"\n"
-                                             << "extern \"C\" void plgpu_emu_launch(void** a, const unsigned* g, "
+            std::ofstream(base + "_cpu.cpp") << detail::replace_assembly(std::string(source))
+                                             << "\nextern \"C\" void plgpu_emu_launch(void** a, const unsigned* g, "
                                                 "unsigned t) { plgpu_emu::launch(&"
                                              << name << ", a, g, t); }\n";
         }
@@ -220,10 +196,10 @@ private:
             }
         }
         // 2. the same text as host C++, with CUDA's execution model emulated
-        const std::string cmd = std::string(PLGPU_CUDA_EMU_CXX) +
-                                " -std=c++20 -O1 -fPIC -shared -I " PLGPU_CUDA_EMU_DIR "/include -include " +
-                                PLGPU_CUDA_EMU_DIR "/device.hpp '" + base + "_cpu.cpp' -o '" + base + ".so' 2> '" +
-                                base + "_cpu.log'";
+        const std::string cmd =
+            std::string(PLGPU_CUDA_EMU_CXX) +
+            " -std=c++20 -O1 -fno-strict-aliasing -fPIC -shared -I " PLGPU_CUDA_EMU_DIR "/include -include " +
+            PLGPU_CUDA_EMU_DIR "/device.hpp '" + base + "_cpu.cpp' -o '" + base + ".so' 2> '" + base + "_cpu.log'";
         if (std::system(cmd.c_str()) != 0) {
             return std::unexpected("the host compiler rejected the CUDA of " + name + " (" + base + ".cu):\n" +
                                    detail::read_file(base + "_cpu.log"));

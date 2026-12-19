@@ -56,7 +56,7 @@ constexpr void layer_norm(plgpu::program<256>& t, const LayerNormArgs& p) { laye
 constexpr void layer_norm_v4(plgpu::program<256, 4>& t, const LayerNormArgs& p) { layer_norm_sweeps(t, p); }
 
 // Rows up to 4096 (softmax's shape). The whole row is one tile held in registers, so x is read once. Fastest at n =
-// 4096, but at n = 1024, 3/4 of the 1024 threads hold only masked lanes (38% SoL): pick `layer_norm` for short rows.
+// 4096, but at n = 1024, 3/4 of the 1024 threads hold only masked lanes: pick `layer_norm` for short rows.
 inline constexpr int kLayerNormMaxRow = 4096;
 constexpr void layer_norm_row(plgpu::program<1024>& t, const LayerNormArgs& p) {
     t.require(p.n <= kLayerNormMaxRow, "n <= 4096 (the row is one tile)");

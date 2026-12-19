@@ -6,9 +6,12 @@
 # kind:    tiles  (1-D tiles: arithmetic, masks, reductions, scans, sorts, loops; gen.py)
 #          blocks (2-D tiles: staged blocks, dot, row reductions; gen_blocks.py)
 #          memory (atomics, shared arrays, bf16, elementwise kernels; gen_memory.py)
-# variant: all (default: Metal, WebGPU, OpenCL and the CUDA emulator), webgpu-plain (WebGPU without subgroups),
-#          metal-checked (out-of-bounds checks), metal-safe (Metal's safe math), half (memory only: half buffers on
-#          Metal, OpenCL and CUDA)
+# variant: all (default: Metal, WebGPU, OpenCL and the CUDA emulator on a Mac; CUDA on Linux),
+#          webgpu-plain (WebGPU without subgroups), metal-checked (out-of-bounds checks), metal-safe (Metal's safe
+#          math), half (memory only: half buffers on Metal, OpenCL and CUDA)
+#
+# PLGPU_FUZZ_STEP=build only compiles, and =run only runs what it built.
+# PLGPU_FUZZ_OUT replaces build/fuzz/.
 #
 # Many seeds at once:  seq 1 40 | xargs -P 6 -I{} tools/fuzz/run.sh tiles {} 20
 # Output goes to build/fuzz/: <kind>-<seed>.inc (the kernels), .log (the compiler), .txt (the run). A seed reproduces
@@ -19,7 +22,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 include=${PLGPU_INCLUDE:-$root/include}
 wgpu=$root/third_party/wgpu-native
-out=$root/build/fuzz
+out=${PLGPU_FUZZ_OUT:-$root/build/fuzz}
+step=${PLGPU_FUZZ_STEP:-all}
 mkdir -p "$out"
 
 case $kind in
@@ -37,25 +41,34 @@ case $variant in
     half) [ "$kind" = memory ] || { echo "half needs kind memory" >&2; exit 2; }; flags=(-DFUZZ_HALF); export FUZZ_HALF=1 ;;
     *) echo "unknown variant: $variant" >&2; exit 2 ;;
 esac
-[ -f "$wgpu/lib/libwgpu_native.dylib" ] || { echo "run tools/fetch_wgpu_native.sh first" >&2; exit 2; }
-
 name=$kind-$variant-$seed
-python3 "$here/$gen" "$seed" "$count" "$out/$name.inc" || exit 1
-# Random kernels compare values in ways clang flags as tautological; the emulator's PTX step builds with -Werror.
-clang=$(command -v /opt/homebrew/opt/llvm/bin/clang++ || command -v /usr/local/opt/llvm/bin/clang++ || true)
-wrapper=$out/clang-wrapper.sh
-if [ -n "$clang" ] && [ ! -x "$wrapper" ]; then
-    printf '#!/bin/bash\nexec %s "$@" -Wno-tautological-compare\n' "$clang" > "$wrapper.$$" && chmod +x "$wrapper.$$" &&
-        mv "$wrapper.$$" "$wrapper"
+if [ "$step" != run ]; then
+    if [ "$(uname)" = Darwin ]; then
+        [ -f "$wgpu/lib/libwgpu_native.dylib" ] || { echo "run tools/fetch_wgpu_native.sh first" >&2; exit 2; }
+        # Random kernels compare values in ways clang flags as tautological; the emulator's PTX step builds with -Werror.
+        clang=$(command -v /opt/homebrew/opt/llvm/bin/clang++ || command -v /usr/local/opt/llvm/bin/clang++ || true)
+        wrapper=$out/clang-wrapper.sh
+        if [ -n "$clang" ] && [ ! -x "$wrapper" ]; then
+            printf '#!/bin/bash\nexec %s "$@" -Wno-tautological-compare\n' "$clang" > "$wrapper.$$" &&
+                chmod +x "$wrapper.$$" && mv "$wrapper.$$" "$wrapper"
+        fi
+        runtimes=(-DPLGPU_HAVE_METAL -DPLGPU_HAVE_WEBGPU -DPLGPU_HAVE_OPENCL -DCL_SILENCE_DEPRECATION
+            -DPLGPU_CUDA_EMU_CXX="\"$(command -v g++-16)\"" -DPLGPU_CUDA_EMU_DIR="\"$root/tests/cuda_emu\""
+            -DPLGPU_CUDA_CLANG="\"${clang:+$wrapper}\"" -I"$wgpu/include"
+            "$wgpu/lib/libwgpu_native.dylib" -Wl,-rpath,"$wgpu/lib"
+            -framework Metal -framework Foundation -lobjc -framework OpenCL)
+    else
+        # shellcheck disable=SC2206  # several flags
+        runtimes=(-DPLGPU_HAVE_CUDA ${PLGPU_CUDA_FLAGS:?the flags that find and link cuda.h, nvrtc.h and their libraries})
+    fi
+    python3 "$here/$gen" "$seed" "$count" "$out/$name.inc" || exit 1
+    # -fwrapv: the host twin's signed arithmetic wraps like the GPU's.
+    g++-16 -w -std=c++26 -freflection -fwrapv -O1 ${flags[@]+"${flags[@]}"} -DFUZZ="\"$out/$name.inc\"" \
+        -I"$include" -I"$root" -I"$root/tests" "$here/$driver" -o "$out/$name" "${runtimes[@]}" \
+        > "$out/$name.log" 2>&1 ||
+        { echo "seed $seed: compile failed (see $out/$name.log)"; grep -m4 "error" "$out/$name.log" | cut -c1-300; exit 1; }
 fi
-# -fwrapv: the host twin's signed arithmetic wraps like the GPU's.
-g++-16 -w -std=c++26 -freflection -fwrapv -O1 ${flags[@]+"${flags[@]}"} -DFUZZ="\"$out/$name.inc\"" \
-    -I"$include" -I"$root" -I"$root/tests" -I"$wgpu/include" -DCL_SILENCE_DEPRECATION \
-    -DPLGPU_CUDA_EMU_CXX="\"$(command -v g++-16)\"" -DPLGPU_CUDA_EMU_DIR="\"$root/tests/cuda_emu\"" \
-    -DPLGPU_CUDA_CLANG="\"${clang:+$wrapper}\"" \
-    "$here/$driver" -o "$out/$name" "$wgpu/lib/libwgpu_native.dylib" -Wl,-rpath,"$wgpu/lib" \
-    -framework Metal -framework Foundation -lobjc -framework OpenCL > "$out/$name.log" 2>&1 ||
-    { echo "seed $seed: compile failed (see $out/$name.log)"; grep -m4 "error" "$out/$name.log" | cut -c1-300; exit 1; }
+[ "$step" = build ] && exit 0
 "$out/$name" > "$out/$name.txt" 2>&1
 status=$?
 echo "$kind $variant seed $seed: $(tail -1 "$out/$name.txt")"

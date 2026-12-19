@@ -157,15 +157,12 @@ constexpr void decode_scores(plgpu::program<32>& t, const DecodeScoresArgsT<P>& 
 
 // out[h, d] = sum_j softmax_j(scores[h, j]) * v(j, d) over j <= pos, for the group's query heads h: the softmax fused
 // into the weighted sum. Grid: (block of kValueDims dims, KV head); one simdgroup per program.
-// Pass 1: each head's row max, from decode_scores' key-block maxima (re-reading both score rows was 27% of the kernel).
+// Pass 1: each head's row max, from decode_scores' key-block maxima, which saves re-reading both score rows.
 // Pass 2: e_h = exp(s_h - max_h), and running sums of e_h and of e_h * v_d. Each V tile is loaded once and used by both
 // heads; a scores row is 4 KB at most and stays in cache. Then
 // out = (sum e v) / (sum e); no normalized probabilities are ever stored.
 // Each pass runs whole tiles unmasked, then one masked tail tile (gemv_rows' structure): a masked load is a select
 // per element, and this kernel is bound by per-element work.
-// Measured alternatives (L = 1024, V from DRAM; V alone is 10.5 us at 200 GB/s): this shape 21.5 us; masked every tile
-// 24.5 us; 4 dims per program 26 us; 256-wide tiles 33-45 us; a one-pass online softmax (running max with rescaling, 12
-// tile carries) 55 us.
 inline constexpr int kValueDims = 2;
 inline constexpr int kValueTile = 128;  // 4 positions per thread per step
 template <Precision P = Precision::f32>

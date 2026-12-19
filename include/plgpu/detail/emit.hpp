@@ -5,6 +5,7 @@
 #include <plgpu/detail/text.hpp>
 #include <plgpu/graph.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <concepts>
 #include <cstddef>
@@ -100,19 +101,20 @@ constexpr int type_index(Type t) { return t == Type::f32 ? 0 : t == Type::i32 ? 
 inline constexpr std::string_view kReduceNames[3] = {"sum", "max", "min"};
 
 // How a 2-D tile (R x C) is split over a program's threads (or simdgroups): a down x across grid, each member owning a
-// rows x cols block, a whole number of `unit` x `unit` fragments. Picks the most square block; ok is false if no grid
+// rows x cols block, a whole number of `unit` x `unit_c` fragments. Picks the most square block; ok is false if no grid
 // divides the tile evenly.
 struct TileSplit {
     int down = 0, across = 0, rows = 0, cols = 0;
     bool ok = false;
 };
-constexpr TileSplit split_tile(int r, int c, int members, int unit = 1) {
+constexpr TileSplit split_tile(int r, int c, int members, int unit = 1, int unit_c = 0) {
     auto skew = [](int a, int b) { return a > b ? a - b : b - a; };
+    if (unit_c == 0) unit_c = unit;
     TileSplit best;
     for (int down = 1; down <= members; ++down) {
         if (members % down != 0) continue;
         const int across = members / down;
-        if ((r / unit) % down != 0 || (c / unit) % across != 0) continue;
+        if ((r / unit) % down != 0 || (c / unit_c) % across != 0) continue;
         const int rows = r / down, cols = c / across;
         if (!best.ok || skew(rows, cols) < skew(best.rows, best.cols)) best = {down, across, rows, cols, true};
     }
@@ -517,7 +519,7 @@ constexpr void emit_sort_network(detail::text& body, int& depth, const SortNetwo
 // from arange with scalar adds), so element k of each chunk is chunk start + k; *divided* if it's a contiguous index
 // divided by a constant D, like q4's `i / 2` or a scale index `i / 32`.
 // `offset_div` is a power of two known to divide a contiguous index's uniform part (so chunk starts are multiples
-// of min(offset_div, V)). With `aligned`, every int uniform is assumed to be a multiple of the vector width V.
+// of min(offset_div, V)).
 struct Affine {
     int kind = 0;  // 0: neither; 1: contiguous; 2: contiguous / div
     int base = -1;
@@ -526,44 +528,61 @@ struct Affine {
 };
 inline constexpr long long kDivCap = 1LL << 30;
 
-constexpr std::vector<Affine> analyze_affine(const Graph& g, bool aligned) {
-    std::vector<Affine> affine(g.nodes.size());
-    std::vector<long long> divisor(g.nodes.size(), 1);  // scalars: a power of two known to divide the value
+// For each scalar node, a power of two known to divide its value. What's known of a uniform: a
+// `require(p.n % 16 == 0, ...)`, which the host checks before it dispatches, and with `aligned`, that every int uniform
+// is a multiple of the vector width.
+constexpr std::vector<long long> analyze_divisors(const Graph& g, bool aligned) {
+    std::vector<long long> divisor(g.nodes.size(), 1), uniform(g.params.size(), aligned ? g.vector : 1);
     auto pow2_factor = [](long long v) {
         if (v == 0) return kDivCap;
         long long f = 1;
         while (v % (f * 2) == 0 && f < kDivCap) f *= 2;
         return f;
     };
+    for (const Node& r : g.nodes) {
+        if (r.op != Op::require || g.nodes[r.a].op != Op::eq) continue;
+        const Node &mod = g.nodes[g.nodes[r.a].a], &zero = g.nodes[g.nodes[r.a].b];
+        if (mod.op != Op::mod || zero.op != Op::constant || zero.imm_i != 0) continue;
+        const Node &n = g.nodes[mod.a], &by = g.nodes[mod.b];
+        if (n.op != Op::param || by.op != Op::constant) continue;
+        uniform[n.param] = std::max(uniform[n.param], pow2_factor(by.imm_i));
+    }
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+        const Node& n = g.nodes[i];
+        if (n.size != 0) continue;
+        switch (n.op) {
+            case Op::constant:
+                divisor[i] = n.type == Type::f32 ? 1 : pow2_factor(n.imm_i);
+                break;
+            case Op::param:
+                divisor[i] = n.type == Type::f32 ? 1 : uniform[n.param];
+                break;
+            case Op::loop_begin:
+                divisor[i] = std::min(divisor[n.a], pow2_factor(n.imm_i));
+                break;
+            case Op::add:
+            case Op::sub:
+                divisor[i] = std::min(divisor[n.a], divisor[n.b]);
+                break;
+            case Op::mul:
+                divisor[i] = std::min(kDivCap, divisor[n.a] * divisor[n.b]);
+                break;
+            default:
+                break;
+        }
+    }
+    return divisor;
+}
+
+constexpr std::vector<Affine> analyze_affine(const Graph& g, bool aligned) {
+    std::vector<Affine> affine(g.nodes.size());
+    const std::vector<long long> divisor = analyze_divisors(g, aligned);
     auto low = [](long long a, long long b) { return a < b ? a : b; };
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];
+        if (n.size == 0) continue;
         auto scalar = [&](int x) { return x >= 0 && g.nodes[x].size == 0; };
         auto contiguous = [&](int x) { return x >= 0 && affine[x].kind == 1; };
-        if (n.size == 0) {
-            switch (n.op) {
-                case Op::constant:
-                    divisor[i] = n.type == Type::f32 ? 1 : pow2_factor(n.imm_i);
-                    break;
-                case Op::param:
-                    divisor[i] = aligned && n.type != Type::f32 && g.vector > 1 ? g.vector : 1;
-                    break;
-                case Op::loop_begin:
-                    divisor[i] = low(divisor[n.a], pow2_factor(n.imm_i));
-                    break;
-                case Op::add:
-                case Op::sub:
-                    divisor[i] = low(divisor[n.a], divisor[n.b]);
-                    break;
-                case Op::mul:
-                    divisor[i] = low(kDivCap, divisor[n.a] * divisor[n.b]);
-                    break;
-                default:
-                    divisor[i] = 1;
-                    break;
-            }
-            continue;
-        }
         if (n.op == Op::arange) {
             affine[i] = {.kind = 1, .offset_div = kDivCap};
         } else if (n.op == Op::add && contiguous(n.a) && scalar(n.b)) {

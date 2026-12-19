@@ -405,8 +405,8 @@ fn subgroup_probe(@builtin(local_invocation_index) lid: u32, @builtin(subgroup_i
     }
 
     // A batch's uniform arguments: 16-byte bindings 256 bytes apart (WebGPU's default minUniformBufferOffsetAlignment)
-    // in 64 KB buffers, each written with one queue write at submission. One GPU buffer and one queue write per uniform
-    // cost ~23 µs of CPU per dispatch.
+    // in 64 KB buffers, each written with one queue write at submission: a buffer and a queue write per uniform would
+    // cost more CPU time than the rest of a dispatch.
     struct UniformArena {
         static constexpr std::size_t kStride = 256, kSlots = 256;
         std::vector<detail::BufferHandle> buffers;

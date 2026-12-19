@@ -55,19 +55,18 @@ auto load_kernel(const Device& dev) {
 // run(name, device) on each runtime the build's variant covers. The default is every runtime.
 template <class Run>
 void on_variant_backends(Run run) {
-    namespace mr = plgpu::metal_runtime;
+    using namespace plgpu_test;
 #if defined(FUZZ_METAL_CHECKED) || defined(FUZZ_METAL_SAFE)
     run("Metal", plgpu_test::unwrap(mr::Device::create(), "Metal device"));
 #elif defined(FUZZ_WEBGPU_PLAIN)
     run("WebGPU (no subgroups)",
         plgpu_test::unwrap(plgpu::webgpu_runtime::Device::create({.subgroups = false}), "WebGPU device"));
-#elif defined(FUZZ_HALF)  // WGSL has no half
-    run("Metal", plgpu_test::unwrap(mr::Device::create(), "Metal device"));
-    run("OpenCL", plgpu_test::unwrap(plgpu::opencl_runtime::Device::create(), "OpenCL device"));
-    run("CUDA (emulator)", plgpu_test::unwrap(plgpu::cuda_emu::Device::create(), "CUDA emulator"));
 #else
     plgpu_test::on_every_backend([&]<template <auto> class>(const char* name, const auto& dev) {
-        run(name, dev);
+#ifdef FUZZ_HALF  // WGSL has no half
+        if constexpr (!plgpu_test::kIsWebGpu<std::remove_cvref_t<decltype(dev)> >)
+#endif
+            run(name, dev);
         return true;
     });
 #endif

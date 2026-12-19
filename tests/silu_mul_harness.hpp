@@ -2,8 +2,7 @@
 #pragma once
 
 #include "gpu_test.hpp"
-
-#include <plgpu/metal_runtime.hpp>
+#include "runtimes.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,8 +14,6 @@
 #include <vector>
 
 namespace plgpu_test {
-
-namespace mr = plgpu::metal_runtime;
 
 // The hand-written baseline, embedded at compile time (C++26 #embed, P1967) and NUL-terminated.
 // unsigned char: #embed yields byte values 0..255, and UTF-8 bytes in comments would narrow into a char.
@@ -63,6 +60,7 @@ inline ErrorStats compare(std::span<const float> gpu, std::span<const double> re
     return s;
 }
 
+#ifdef PLGPU_HAVE_METAL
 // Device buffers for one problem size, filled with inputs.
 struct Problem {
     int n, inter;
@@ -84,5 +82,6 @@ struct Problem {
         return dev.dispatch(pso, bindings, elements(), repeat);
     }
 };
+#endif
 
 }  // namespace plgpu_test

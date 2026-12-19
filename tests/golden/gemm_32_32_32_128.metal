@@ -35,6 +35,7 @@ kernel void gemm_32_32_32_128(device float* c [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 v7[2][2];
     v7[0][0] = v3[0][0]; v7[0][1] = v3[0][1]; v7[1][0] = v3[1][0]; v7[1][1] = v3[1][1];
+#pragma clang loop unroll(full)
     for (uint kk = 0; kk < 32; kk += 8) {
       simdgroup_float8x8 a_frag[2], b_frag[2];
       simdgroup_load(a_frag[0], v5 + ((sg / 2) * 16 + 8 * 0) * 32 + kk, 32); simdgroup_load(a_frag[1], v5 + ((sg / 2) * 16 + 8 * 1) * 32 + kk, 32);

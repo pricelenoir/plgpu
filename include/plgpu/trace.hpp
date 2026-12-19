@@ -411,8 +411,8 @@ constexpr bool host_computable(const Graph& g, int x) {
     }
 }
 
-// `(x >= lo) & (x < hi)` as one unsigned compare. Metal's compiler doesn't fold the pair (it can't know hi >= lo), and
-// the two compares cost 9% in a 3x3 filter. unsigned(x - lo) < (hi > lo ? unsigned(hi - lo) : 0) is exact for every int
+// `(x >= lo) & (x < hi)` as one unsigned compare. Metal's compiler doesn't fold the pair (it can't know hi >= lo).
+// unsigned(x - lo) < (hi > lo ? unsigned(hi - lo) : 0) is exact for every int
 // or unsigned x when lo and hi are uniform (the width is computed once per program).
 struct RangeTest {
     int x = -1, bound = -1;
@@ -1384,8 +1384,8 @@ public:
                                           const bounds<RL, RH>& rows, const bounds<CL, CH>& cols, F fill) {
         return load_block_impl<R, C>(buffer, row, col, ld, true, masked_bounds(rows, cols, fill), float(fill));
     }
-    // Row bounds only: columns aren't tested, so every column must be in bounds. Column tests cost ~6% of a masked conv
-    // whose columns can't leave the matrix.
+    // Row bounds only: columns aren't tested, so every column must be in bounds. Cheaper than testing both when
+    // the columns can't leave the matrix.
     template <int R, int C, class T, detail::operand Row, detail::operand Col, detail::operand Ld, class RL, class RH,
               class F>
         requires std::is_arithmetic_v<F>

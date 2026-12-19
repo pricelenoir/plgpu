@@ -82,22 +82,46 @@ constexpr const char* msl = plgpu::compile<plgpu::metal, silu_mul>();  // or wgs
 Kernels can also work on tiles, with reductions, loops, sorts and matrix products. See [`kernels/`](kernels/) for
 softmax, RMSNorm, GEMV, GEMM, attention and more.
 
+## Backends
+
+| Backend | Host runtime | Platform |
+|---|---|---|
+| Metal | `plgpu/metal_runtime.hpp` | macOS 15 or later, Apple silicon |
+| WebGPU | `plgpu/webgpu_runtime.hpp` | macOS 15 or later, Apple silicon |
+| OpenCL 1.2 | `plgpu/opencl_runtime.hpp` | macOS; Linux with an NVIDIA GPU |
+| CUDA | `plgpu/cuda_runtime.hpp` | Linux with an NVIDIA GPU |
+
+On CUDA, matrix products of half-precision blocks need compute capability 7.5 (Turing) or newer.
+
 ## Build
 
-You need GCC 16 or later and CMake 3.28. The runtimes and GPU tests need macOS 15 or later on Apple silicon.
+You need GCC 16 or later and CMake 3.28 or later. The CUDA runtime also needs the CUDA Toolkit, which CMake looks for in
+`CUDA_PATH` and `/usr/local/cuda`.
 
 ```sh
-brew install gcc cmake
-tools/fetch_wgpu_native.sh  # WebGPU runtime; also needed for the Qwen3 example
+brew install gcc cmake      # macOS
+tools/fetch_wgpu_native.sh  # macOS, optional: the WebGPU runtime
 cmake --preset default
 cmake --build --preset default
 ctest --preset default
 ```
 
-`tools/fuzz/run.sh` checks random kernels on every backend against the same code run as plain C++.
+CMake builds the runtimes it finds, and the tests for them. `tools/fuzz/run.sh` compares random kernels on every backend
+with the same code run as plain C++.
 
-To use plgpu in your own project, add `include/` to the include path and compile with `-std=c++26 -freflection`. With
-CMake, link `plgpu_metal`, `plgpu_webgpu` or `plgpu_opencl` to get a runtime too.
+## Use it in your project
+
+```sh
+cmake --install build/default --prefix ~/.local
+```
+
+```cmake
+find_package(plgpu REQUIRED)
+target_link_libraries(app PRIVATE plgpu::plgpu)  # on macOS, plgpu::metal or plgpu::opencl adds a runtime
+```
+
+With `add_subdirectory(plgpu)`, link `plgpu_metal`, `plgpu_webgpu`, `plgpu_opencl` or `plgpu_cuda` for a runtime. Without
+CMake, add `include/` to the include path and compile with `-std=c++26 -freflection`.
 
 ## Run Qwen3-0.6B
 
@@ -109,14 +133,10 @@ done
 ./build/default/qwen3 third_party/qwen3-0.6b "What is the capital of France?"
 ```
 
-`--format` is `q4`, `q8` (the default) or `bf16`, from smallest to most accurate. `q4` is the fastest, but 4 bits are too
-coarse for a model this small: expect wrong answers and repeated text. `--backend` is `metal` (the default), `webgpu` or
-`opencl`.
-
-## Status
-
-The Metal, WebGPU and OpenCL backends are tested on an M1 Pro. The CUDA output is tested on a CPU emulator and hasn't
-run on NVIDIA hardware, and there is no CUDA runtime yet.
+| Option | Values |
+|---|---|
+| `--format` | `q4`, `q8` (default) or `bf16`: smaller and faster to more accurate. `q4` is noticeably less accurate. |
+| `--backend` | `metal`, `cuda`, `webgpu` or `opencl`. The default is the first one in your build. |
 
 ## License
 

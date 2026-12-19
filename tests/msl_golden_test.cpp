@@ -101,5 +101,13 @@ int main() {
     // CUDA: the warp-shuffle reduction helper, __shared__ arrays and make_float4 staging.
     ok &= check("rms_norm", plgpu::compile<plgpu::cuda, plgpu_kernels::rms_norm>(), ".cu");
     ok &= check("gemm_64_64_32_256", plgpu::compile<plgpu::cuda, plgpu_kernels::gemm<64, 64, 32, 256>>(), ".cu");
+    ok &= check("gemm_wt_64_64_16_128_f16",  // tensor cores
+                plgpu::compile<plgpu::cuda, plgpu_kernels::gemm_wt<64, 64, 16, 128, plgpu_kernels::Precision::f16>>(),
+                ".cu");
+    ok &= check(
+        "flash_attention_hd128_16_32_256_f16_f16",  // tensor cores with tiles in the rows layout
+        plgpu::compile<plgpu::cuda, plgpu_kernels::flash_attention_hd128<16, 32, 256, plgpu_kernels::Precision::f16,
+                                                                         plgpu_kernels::Precision::f16>>(),
+        ".cu");
     return ok ? 0 : 1;
 }

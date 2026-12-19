@@ -9,6 +9,7 @@
 
 #include "../kernels/attention.hpp"
 #include "../kernels/gemm.hpp"
+#include "../kernels/prefill_block.hpp"
 #include "../kernels/q4_gemm.hpp"
 
 #include <print>
@@ -38,8 +39,8 @@ DispatchFn plgpu_gemm(const mr::Device& dev, const mr::Kernel<plgpu_kernels::gem
 // The unfused q4 GEMM + bias + SiLU at the transformer block's gate projection (M=256, K=1024, N=3072), interleaved:
 // the one-time dequantize, the GEMM on the f32 copy (Wᵀ), the epilogue, and the plain f32 gemm for reference. Then the
 // fused kernel (q4 dequantized while staged, bias as a 2-D gather) in two configurations. Then the half path: the Metal
-// prefill's GEMM (gemm_wt on half X and half dequantized weights, 64x64x16, 128 threads) against the fused kernel with
-// half X, which needs no weight scratch.
+// prefill's GEMM (gemm_panels on half X and half dequantized weights, 64x32x32, 64 threads, plus its dequantize pass)
+// and the same on rows (gemm_wt) against the fused kernel with half X, which needs no weight scratch.
 void q4_gemm_section(const mr::Device& dev) {
     constexpr int M = 256, K = 1024, N = 3072, BM = 64, BN = 64, BK = 16, T = 256;
     auto dq = or_die(dev.load<plgpu_kernels::dequant_q4>());
@@ -50,6 +51,10 @@ void q4_gemm_section(const mr::Device& dev) {
     auto fused16 = or_die(dev.load<plgpu_kernels::gemm_q4_bias_silu<BM, BN, 16, T>>());
     constexpr auto kHalf = plgpu_kernels::Precision::f16;
     auto bt_half = or_die(dev.load<plgpu_kernels::gemm_wt<BM, BN, 16, 128, kHalf>>());
+    auto panels_half = or_die(dev.load<plgpu_kernels::gemm_panels<BM, 32, 32, 64, kHalf>>());
+    auto dq_panels = or_die(dev.load<plgpu_kernels::dequant_panels<plgpu_kernels::Format::q4, kHalf, 32>>());
+    auto fused_h32_64 = or_die(dev.load<plgpu_kernels::gemm_q4_bias_silu<BM, 32, 32, 64, kHalf>>());
+    auto fused_h16_64 = or_die(dev.load<plgpu_kernels::gemm_q4_bias_silu<BM, 32, 16, 64, kHalf>>());
     auto fused_h16_256 = or_die(dev.load<plgpu_kernels::gemm_q4_bias_silu<BM, BN, 16, T, kHalf>>());
     auto fused_h16 = or_die(dev.load<plgpu_kernels::gemm_q4_bias_silu<BM, BN, 16, 128, kHalf>>());
     auto fused_h32_256 = or_die(dev.load<plgpu_kernels::gemm_q4_bias_silu<BM, BN, 32, T, kHalf>>());
@@ -67,10 +72,10 @@ void q4_gemm_section(const mr::Device& dev) {
     for (auto& v : xh.span()) v = plgpu::half::from_float(dist(rng));
     for (auto& v : wh.span()) v = plgpu::half::from_float(dist(rng));
     auto run = [](auto r) { return or_die(std::move(r)).gpu_seconds; };
-    auto fused_half = [&](const auto& kernel) {
-        return [&](int r) {
+    auto fused_half = [&](const auto& kernel, std::size_t columns) {
+        return [&, columns](int r) {
             return run(dev.dispatch(kernel, {.y = y, .x = xh, .w = wq, .scales = scales, .bias = bias, .n = N, .k = K},
-                                    mr::Device::Groups{N / BN, M / BM, 1}, r));
+                                    mr::Device::Groups{N / columns, M / BM, 1}, r));
         };
     };
     const int count = N * K;
@@ -81,7 +86,7 @@ void q4_gemm_section(const mr::Device& dev) {
          },
          [&](int r) {
              return run(dev.dispatch(bt, {.c = z, .a = x, .w = wf, .m = M, .n = N, .k = K},
-                                     mr::Device::Groups{N / BN, M / BM, 1}, r));
+                                     mr::Device::Groups{M / BM, N / BN, 1}, r));
          },
          [&](int r) { return run(dev.dispatch(epi, {.y = y, .z = z, .bias = bias, .n = N}, std::size_t(M) * N, r)); },
          [&](int r) {
@@ -98,21 +103,33 @@ void q4_gemm_section(const mr::Device& dev) {
          },
          [&](int r) {
              return run(dev.dispatch(bt_half, {.c = z, .a = xh, .w = wh, .m = M, .n = N, .k = K},
-                                     mr::Device::Groups{N / BN, M / BM, 1}, r));
+                                     mr::Device::Groups{M / BM, N / BN, 1}, r));
          },
-         fused_half(fused_h16_256), fused_half(fused_h16), fused_half(fused_h32_256)},
+         fused_half(fused_h16_256, BN), fused_half(fused_h16, BN), fused_half(fused_h32_256, BN),
+         fused_half(fused_h32_64, 32), fused_half(fused_h16_64, 32),
+         [&](int r) {
+             return run(dev.dispatch(panels_half, {.c = z, .a = xh, .w = wh, .m = M, .n = N, .k = K},
+                                     mr::Device::Groups{M / BM, N / 32, 1}, r));
+         },
+         [&](int r) {
+             return run(dev.dispatch(dq_panels, {.wf = wh, .w = wq, .scales = scales, .count = count, .k = K},
+                                     std::size_t(count / plgpu_kernels::kDequantWeightsBlock), r));
+         }},
         20, 10, 10);
     const double flops = 2.0 * M * N * K;
     std::println("\nq4 GEMM workaround, M={} K={} N={}: {:.2f} GFLOP, speed of light {}", M, K, N, flops / 1e9,
                  us(flops / kPeakFlops));
     const char* names[] = {
-        "dequant_q4 (once, at load)",  "gemm_wt (64x64x16x256)",          "bias_silu epilogue",
-        "plain f32 gemm (reference)",  "fused q4 + bias + silu 64x64x32", "fused q4 + bias + silu 64x64x16",
-        "half gemm_wt (64x64x16x128)", "fused half 64x64x16x256",         "fused half 64x64x16x128",
-        "fused half 64x64x32x256"};
+        "dequant_q4 (once, at load)",   "gemm_wt (64x64x16x256)",           "bias_silu epilogue",
+        "plain f32 gemm (reference)",   "fused q4 + bias + silu 64x64x32",  "fused q4 + bias + silu 64x64x16",
+        "half gemm_wt (64x64x16x128)",  "fused half 64x64x16x256",          "fused half 64x64x16x128",
+        "fused half 64x64x32x256",      "fused half 64x32x32x64",           "fused half 64x32x16x64",
+        "half gemm_panels 64x32x32x64", "dequant_panels q4 (once a prompt)"};
     for (std::size_t i = 0; i < stats.size(); ++i) {
         std::println("  {:<30} {:>14} {:>14}  {}", names[i], us(stats[i].gpu_single), us(stats[i].gpu_amortized),
-                     i != 0 && i != 2 ? std::format("{:.2f} TFLOPS", flops / stats[i].gpu_amortized / 1e12) : "");
+                     i != 0 && i != 2 && i + 1 != stats.size()
+                         ? std::format("{:.2f} TFLOPS", flops / stats[i].gpu_amortized / 1e12)
+                         : "");
     }
 }
 

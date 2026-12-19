@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.28)
+project(plgpu_installed_consumer LANGUAGES CXX)
+find_package(plgpu 0.1 REQUIRED)
+add_executable(consumer ../consumer/main.cpp)
+target_link_libraries(consumer PRIVATE plgpu::plgpu)

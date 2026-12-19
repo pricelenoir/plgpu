@@ -4,12 +4,6 @@
 
 #include "../kernels/transformer_block.hpp"
 
-#include <plgpu/metal_runtime.hpp>
-#if __has_include(<webgpu/webgpu.h>)  // only targets that link wgpu-native see its headers
-#include <plgpu/webgpu_runtime.hpp>
-#define PLGPU_HAVE_WEBGPU 1
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <cstddef>

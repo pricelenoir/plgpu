@@ -2,20 +2,12 @@
 // double-precision CPU references and tolerances as the Metal tests. Built a second time with PLGPU_TEST_OPENCL as
 // opencl_gpu_test: the same checks on the OpenCL runtime, which has the same API. Built a third time with
 // PLGPU_TEST_CUDA_EMU as cuda_emu_test: the CUDA output, compiled to PTX by clang and run on a CPU emulator
-// (tests/cuda_emu), since there's no NVIDIA GPU here.
+// (tests/cuda_emu). Built a fourth time with PLGPU_TEST_CUDA as cuda_gpu_test: the CUDA output on an NVIDIA GPU.
 #include "gemv_harness.hpp"
 #include "gpu_test.hpp"
 #include "row_kernels_harness.hpp"
+#include "runtimes.hpp"
 #include "silu_mul_harness.hpp"
-
-#include <plgpu/metal_runtime.hpp>
-#ifdef PLGPU_TEST_OPENCL
-#include <plgpu/opencl_runtime.hpp>
-#elif defined(PLGPU_TEST_CUDA_EMU)
-#include "cuda_emu/runtime.hpp"
-#else
-#include <plgpu/webgpu_runtime.hpp>
-#endif
 
 #include "../kernels/flash_attention.hpp"
 #include "../kernels/gemm.hpp"
@@ -42,7 +34,11 @@ constexpr bool kOpenCl = true;
 #elif defined(PLGPU_TEST_CUDA_EMU)
 namespace wr = plgpu::cuda_emu;
 constexpr bool kOpenCl = false;
+#elif defined(PLGPU_TEST_CUDA)
+namespace wr = plgpu::cuda_runtime;
+constexpr bool kOpenCl = false;
 #else
+#define PLGPU_TEST_WEBGPU
 namespace wr = plgpu::webgpu_runtime;
 constexpr bool kOpenCl = false;
 #endif
@@ -78,7 +74,16 @@ bool check_upload(const wr::Device& dev) {
     return ok;
 }
 
-#if !defined(PLGPU_TEST_OPENCL) && !defined(PLGPU_TEST_CUDA_EMU)
+// Source that doesn't compile is an error from load that names the kernel, and the device still works after it.
+bool check_bad_source(const wr::Device& dev) {
+    const auto r = dev.load<k::scale_by>("this is not a kernel");
+    const bool ok = !r && r.error().contains("scale_by");
+    std::println("{} source that doesn't compile: {}", ok ? "ok  " : "FAIL",
+                 r ? std::string("accepted") : r.error().substr(0, r.error().find('\n')));
+    return ok;
+}
+
+#ifdef PLGPU_TEST_WEBGPU
 // Too many workgroups for WebGPU is an error from dispatch, not an abort inside wgpu.
 bool check_grid_limit(const wr::Device& dev) {
     auto kernel = dev.load<k::gemm<32, 32, 32, 128>>();
@@ -267,6 +272,7 @@ bool check_gemm(const wr::Device& dev, int m, int n, int kk) {
 
 }  // namespace
 
+#ifdef PLGPU_HAVE_METAL
 // Flash attention under WebGPU (WGSL's rows layout) vs. the same kernel on Metal, which flash_gpu_test checks against a
 // CPU reference and the unfused path. Causal, 16 heads, GQA 2:1, head 64, random inputs.
 template <auto K>
@@ -292,16 +298,18 @@ bool check_flash(const wr::Device& dev, const mr::Device& metal, int bq, int n) 
     return report(std::format("{} S={} vs. Metal", plgpu::kernel_name<K>(), n),
                   max_scaled_error(w, std::vector<double>(m.begin(), m.end())));
 }
+#endif
 
 int main() {
     const auto dev = unwrap(wr::Device::create(), "device");
-#if defined(PLGPU_TEST_OPENCL) || defined(PLGPU_TEST_CUDA_EMU)
-    std::println("Device: {}", dev.name());
-#else
+#ifdef PLGPU_TEST_WEBGPU
     std::println("WebGPU adapter: {}; subgroup reductions: {}", dev.name(), dev.subgroups() ? "on" : "off");
+#else
+    std::println("Device: {}", dev.name());
 #endif
     bool ok = check_upload(dev);
-#if !defined(PLGPU_TEST_OPENCL) && !defined(PLGPU_TEST_CUDA_EMU)
+    ok &= check_bad_source(dev);
+#ifdef PLGPU_TEST_WEBGPU
     ok &= check_grid_limit(dev);
 #endif
     ok &= check_silu_mul(dev);
@@ -309,7 +317,7 @@ int main() {
     ok &= check_rms_norm(dev);
     ok &= check_layer_norm<k::layer_norm>(dev);
     ok &= check_layer_norm<k::layer_norm_v4>(dev);
-    if constexpr (!kOpenCl) {  // 1024 threads per program: the M1 Pro's OpenCL allows 256
+    if constexpr (!kOpenCl) {  // 1024 threads per program: Apple's OpenCL allows 256
         ok &= check_layer_norm<k::layer_norm_row>(dev);
         ok &= check_failed_dispatch_recovers(dev);
         ok &= check_softmax<k::softmax>(dev, {4096, 1000, 1});
@@ -321,6 +329,7 @@ int main() {
     ok &= check_gemm<32, 32, 32, 128>(dev, 64, 96, 160);
     ok &= check_gemm<64, 64, 32, 256>(dev, 256, 256, 256);
     ok &= check_gemm<64, 64, 32, 256>(dev, 128, 192, 96);
+#ifdef PLGPU_HAVE_METAL
     if (auto metal = mr::Device::create(); metal) {
         ok &= check_flash<k::flash_attention_webgpu>(dev, *metal, k::kFlashQueries, 1024);
         ok &= check_flash<k::flash_attention_32_16_128>(dev, *metal, 32, 1024);
@@ -328,5 +337,6 @@ int main() {
         ok = false;
         std::println("FAIL Metal device for the flash cross-check: {}", metal.error());
     }
+#endif
     return finish(ok);
 }

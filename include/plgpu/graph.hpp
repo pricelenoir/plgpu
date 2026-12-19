@@ -48,8 +48,8 @@ constexpr int bytes_of(Type t) {
 }
 
 // The most threadgroup (MSL) / workgroup (WGSL) memory a kernel may declare. It's what Metal
-// (maxThreadgroupMemoryLength) and wgpu (maxComputeWorkgroupStorageSize) report on the M1 Pro. Neither rejects a shader
-// over it: a 54 KB one ran there, so the emitters check it instead.
+// (maxThreadgroupMemoryLength) and wgpu (maxComputeWorkgroupStorageSize) report on Apple GPUs. Neither rejects a shader
+// over it, so the emitters check it.
 inline constexpr int kMaxWorkgroupBytes = 32768;
 
 enum class Op : unsigned char {

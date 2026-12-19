@@ -12,9 +12,13 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSIO
                       "${CMAKE_CXX_COMPILER_VERSION}. Use the preset: cmake --preset default")
 endif()
 
+include(GNUInstallDirs)
+
 # Header-only library.
 add_library(plgpu INTERFACE)
-target_include_directories(plgpu INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_library(plgpu::plgpu ALIAS plgpu)
+target_include_directories(plgpu INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+                                           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(plgpu INTERFACE cxx_std_26)
 target_compile_options(plgpu INTERFACE -freflection)
 
@@ -23,10 +27,34 @@ target_compile_options(plgpu INTERFACE -freflection)
 if(APPLE)
   add_library(plgpu_metal INTERFACE)
   target_link_libraries(plgpu_metal INTERFACE plgpu "-framework Metal" "-framework Foundation" objc)
+  set_target_properties(plgpu_metal PROPERTIES EXPORT_NAME metal)
+  add_library(plgpu::metal ALIAS plgpu_metal)
   # The OpenCL 1.2 runtime (opencl_runtime.hpp). Deprecated by Apple since macOS 10.14, still shipped.
   add_library(plgpu_opencl INTERFACE)
   target_link_libraries(plgpu_opencl INTERFACE plgpu "-framework OpenCL")
   target_compile_definitions(plgpu_opencl INTERFACE CL_SILENCE_DEPRECATION)
+  set_target_properties(plgpu_opencl PROPERTIES EXPORT_NAME opencl)
+  add_library(plgpu::opencl ALIAS plgpu_opencl)
+else()
+  find_package(OpenCL QUIET)
+  if(OpenCL_FOUND)
+    add_library(plgpu_opencl INTERFACE)
+    target_link_libraries(plgpu_opencl INTERFACE plgpu OpenCL::OpenCL)
+  endif()
+endif()
+
+# The CUDA runtime (cuda_runtime.hpp): the driver API (cuda.h, libcuda) and NVRTC (nvrtc.h, libnvrtc). No nvcc. Found in
+# the CUDA Toolkit, or wherever these four variables point.
+set(plgpu_cuda_roots $ENV{CUDA_PATH} /usr/local/cuda)
+find_path(PLGPU_CUDA_INCLUDE_DIR cuda.h HINTS ${plgpu_cuda_roots} PATH_SUFFIXES include)
+find_path(PLGPU_NVRTC_INCLUDE_DIR nvrtc.h HINTS ${plgpu_cuda_roots} PATH_SUFFIXES include)
+find_library(PLGPU_CUDA_LIBRARY NAMES cuda libcuda.so.1 HINTS ${plgpu_cuda_roots} PATH_SUFFIXES lib64/stubs)
+find_library(PLGPU_NVRTC_LIBRARY NAMES nvrtc HINTS ${plgpu_cuda_roots} PATH_SUFFIXES lib64)
+if(PLGPU_CUDA_INCLUDE_DIR AND PLGPU_NVRTC_INCLUDE_DIR AND PLGPU_CUDA_LIBRARY AND PLGPU_NVRTC_LIBRARY)
+  add_library(plgpu_cuda INTERFACE)
+  target_include_directories(plgpu_cuda SYSTEM INTERFACE ${PLGPU_CUDA_INCLUDE_DIR} ${PLGPU_NVRTC_INCLUDE_DIR})
+  target_compile_definitions(plgpu_cuda INTERFACE PLGPU_CUDA_INCLUDE_DIR="${PLGPU_CUDA_INCLUDE_DIR}")
+  target_link_libraries(plgpu_cuda INTERFACE plgpu ${PLGPU_CUDA_LIBRARY} ${PLGPU_NVRTC_LIBRARY})
 endif()
 
 # The WebGPU runtime (webgpu_runtime.hpp), through wgpu-native. Fetch it first with tools/fetch_wgpu_native.sh.
@@ -38,6 +66,28 @@ if(APPLE AND EXISTS ${PLGPU_WGPU_DIR}/lib/libwgpu_native.dylib)
 else()
   message(STATUS "wgpu-native not found in ${PLGPU_WGPU_DIR}: the targets that use WebGPU are skipped "
                  "(run tools/fetch_wgpu_native.sh)")
+endif()
+
+# `cmake --install`: the headers and a package config, so another project can find_package(plgpu). Only the targets that
+# mean the same on every machine are exported: WebGPU's points at this checkout's wgpu-native, CUDA's and Linux's OpenCL
+# at this machine's libraries.
+option(PLGPU_INSTALL "Generate plgpu's install rules" ${PROJECT_IS_TOP_LEVEL})
+if(PLGPU_INSTALL)
+  include(CMakePackageConfigHelpers)
+  set(PLGPU_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/plgpu)
+  set(plgpu_exported plgpu)
+  if(APPLE)
+    list(APPEND plgpu_exported plgpu_metal plgpu_opencl)
+  endif()
+  install(TARGETS ${plgpu_exported} EXPORT plgpuTargets)
+  install(DIRECTORY include/plgpu DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(EXPORT plgpuTargets NAMESPACE plgpu:: DESTINATION ${PLGPU_CMAKE_DIR})
+  configure_package_config_file(cmake/plgpuConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/plgpuConfig.cmake
+                                INSTALL_DESTINATION ${PLGPU_CMAKE_DIR})
+  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/plgpuConfigVersion.cmake
+                                   COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/plgpuConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/plgpuConfigVersion.cmake
+          DESTINATION ${PLGPU_CMAKE_DIR})
 endif()
 
 # A project that adds plgpu with add_subdirectory gets the libraries above, not the tests, benchmarks and example.
@@ -63,11 +113,18 @@ target_compile_definitions(plgpu_cuda_emu INTERFACE
 
 enable_testing()
 
-# plgpu_program(<name> <source> [targets to link...]): an executable that can include the shared test harnesses.
+# plgpu_program(<name> <source> [targets to link...]): an executable that can include the shared test harnesses. Each
+# runtime it links defines PLGPU_HAVE_METAL, _WEBGPU, _OPENCL or _CUDA.
 function(plgpu_program name source)
   add_executable(${name} ${source})
   target_link_libraries(${name} PRIVATE plgpu ${ARGN})
   target_include_directories(${name} PRIVATE tests)
+  foreach(runtime METAL WEBGPU OPENCL CUDA)
+    string(TOLOWER plgpu_${runtime} target)
+    if(target IN_LIST ARGN)
+      target_compile_definitions(${name} PRIVATE PLGPU_HAVE_${runtime})
+    endif()
+  endforeach()
 endfunction()
 # The same, also registered as a test.
 function(plgpu_test name source)
@@ -116,8 +173,10 @@ plgpu_compile_fail(stage_step_count "returns a std::array of W elements")
 plgpu_compile_fail(shared_float "a shared array holds int or unsigned")
 plgpu_compile_fail(duplicate_slot "arguments `Args::a` and `Args::b` both use buffer slot 1")
 plgpu_compile_fail(slot_out_of_range "argument `Args::a` uses buffer slot 31, outside Metal's 0..30")
-plgpu_compile_fail(buffer_element_mismatch "a buffer of `int` can't bind to a `plgpu::in<float>` argument")
-plgpu_compile_fail(wrong_args_struct "these arguments aren't this kernel's argument struct")
+if(APPLE)  # these two include a runtime
+  plgpu_compile_fail(buffer_element_mismatch "a buffer of `int` can't bind to a `plgpu::in<float>` argument")
+  plgpu_compile_fail(wrong_args_struct "these arguments aren't this kernel's argument struct")
+endif()
 plgpu_compile_fail(loop_value_escapes "a value defined inside a for_range body is used after the loop")
 # The message is the first error line, as a static_assert.
 plgpu_compile_fail(tile_length_mismatch "error: static assertion failed: plgpu: tiles of different lengths can't be combined")
@@ -144,9 +203,67 @@ add_test(NAME cmake_consumer
                  --build-and-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer ${CMAKE_CURRENT_BINARY_DIR}/consumer
                  --build-generator ${CMAKE_GENERATOR}
                  --build-options -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+# Or install plgpu and find_package it.
+set(PLGPU_TEST_PREFIX ${CMAKE_CURRENT_BINARY_DIR}/install-test)
+add_test(NAME install COMMAND ${CMAKE_COMMAND} --install ${CMAKE_CURRENT_BINARY_DIR} --prefix ${PLGPU_TEST_PREFIX})
+set_tests_properties(install PROPERTIES FIXTURES_SETUP installed)
+add_test(NAME cmake_installed_consumer
+         COMMAND ${CMAKE_CTEST_COMMAND}
+                 --build-and-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer_installed
+                                  ${CMAKE_CURRENT_BINARY_DIR}/consumer_installed
+                 --build-generator ${CMAKE_GENERATOR}
+                 --build-options -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} -DCMAKE_PREFIX_PATH=${PLGPU_TEST_PREFIX})
+set_tests_properties(cmake_installed_consumer PROPERTIES FIXTURES_REQUIRED installed)
 
 # The GPU tests compare each kernel with a CPU reference on the real device. The *_bench programs are measurements, run
 # by hand.
+#
+# The portable tests run on every runtime this machine has, and on the CUDA emulator if it has no CUDA.
+set(all_backends)
+foreach(runtime metal webgpu opencl cuda)
+  if(TARGET plgpu_${runtime})
+    list(APPEND all_backends plgpu_${runtime})
+  endif()
+endforeach()
+set(gpu_backends ${all_backends})
+if(NOT TARGET plgpu_cuda)
+  list(APPEND all_backends plgpu_cuda_emu)
+endif()
+
+plgpu_test(gemm_gpu_test tests/gemm_gpu_test.cpp ${all_backends})
+plgpu_test(q4_gemm_gpu_test tests/q4_gemm_gpu_test.cpp ${all_backends})
+plgpu_test(dsl_features_gpu_test tests/dsl_features_gpu_test.cpp ${all_backends})  # atomics, scans, sorts, masks, ...
+plgpu_test(survey_gpu_test tests/survey_gpu_test.cpp ${all_backends})  # kernels/survey.hpp
+plgpu_test(block_gpu_test tests/block_gpu_test.cpp ${all_backends})  # a whole transformer block
+plgpu_test(decode_gpu_test tests/decode_gpu_test.cpp ${all_backends})  # decode steps in every weight format
+plgpu_test(token_loop_gpu_test tests/token_loop_gpu_test.cpp ${all_backends})  # sampling on the GPU, several layers
+plgpu_test(qwen3_gpu_test tests/qwen3_gpu_test.cpp ${all_backends})  # Qwen3's layer: head dim 128, QK-norm
+if(gpu_backends)
+  plgpu_test(flash_gpu_test tests/flash_gpu_test.cpp ${gpu_backends})  # 2048 tokens: too slow on the emulator
+  plgpu_program(qwen3 examples/qwen3/qwen3.cpp ${gpu_backends})  # generate text with Qwen3-0.6B
+  plgpu_program(qwen3_profile bench/qwen3_profile.cpp ${gpu_backends})  # the time of each of its kernels
+endif()
+
+# webgpu_gpu_test.cpp checks every kernel on one runtime. On a Mac it also compares flash attention with Metal's.
+set(metal)
+if(APPLE)
+  set(metal plgpu_metal)
+endif()
+plgpu_test(cuda_emu_test tests/webgpu_gpu_test.cpp plgpu_cuda_emu ${metal})
+target_compile_definitions(cuda_emu_test PRIVATE PLGPU_TEST_CUDA_EMU)
+if(TARGET plgpu_webgpu)
+  plgpu_test(webgpu_gpu_test tests/webgpu_gpu_test.cpp plgpu_webgpu ${metal})
+endif()
+if(TARGET plgpu_opencl)
+  plgpu_test(opencl_gpu_test tests/webgpu_gpu_test.cpp plgpu_opencl ${metal})
+  target_compile_definitions(opencl_gpu_test PRIVATE PLGPU_TEST_OPENCL)
+endif()
+if(TARGET plgpu_cuda)
+  plgpu_test(cuda_gpu_test tests/webgpu_gpu_test.cpp plgpu_cuda)
+  target_compile_definitions(cuda_gpu_test PRIVATE PLGPU_TEST_CUDA)
+  plgpu_program(cuda_bench bench/cuda_bench.cpp plgpu_cuda)
+endif()
+
 if(APPLE)
   plgpu_test(silu_mul_gpu_test tests/silu_mul_gpu_test.cpp plgpu_metal)
   plgpu_test(bindings_gpu_test tests/bindings_gpu_test.cpp plgpu_metal)  # typed dispatch
@@ -154,15 +271,6 @@ if(APPLE)
   plgpu_test(layer_norm_gpu_test tests/layer_norm_gpu_test.cpp plgpu_metal)
   plgpu_test(dsl_checks_gpu_test tests/dsl_checks_gpu_test.cpp plgpu_metal)  # checked mode, require(), carries
   plgpu_test(gemv_gpu_test tests/gemv_gpu_test.cpp plgpu_metal)
-  plgpu_test(gemm_gpu_test tests/gemm_gpu_test.cpp plgpu_metal plgpu_opencl plgpu_cuda_emu)
-  plgpu_test(q4_gemm_gpu_test tests/q4_gemm_gpu_test.cpp plgpu_metal plgpu_opencl plgpu_cuda_emu)
-  plgpu_test(flash_gpu_test tests/flash_gpu_test.cpp plgpu_metal)
-  # webgpu_gpu_test.cpp's checks on the OpenCL runtime, and on the CUDA output (compiled to PTX by clang and run on a
-  # CPU emulator). Metal is there for the shared harnesses.
-  plgpu_test(opencl_gpu_test tests/webgpu_gpu_test.cpp plgpu_opencl plgpu_metal)
-  target_compile_definitions(opencl_gpu_test PRIVATE PLGPU_TEST_OPENCL)
-  plgpu_test(cuda_emu_test tests/webgpu_gpu_test.cpp plgpu_cuda_emu plgpu_metal)
-  target_compile_definitions(cuda_emu_test PRIVATE PLGPU_TEST_CUDA_EMU)
 
   plgpu_program(silu_mul_bench bench/silu_mul_bench.cpp plgpu_metal)
   plgpu_program(row_kernels_bench bench/row_kernels_bench.cpp plgpu_metal)
@@ -176,23 +284,7 @@ if(APPLE)
   target_compile_definitions(opencl_bench PRIVATE PLGPU_BENCH_OPENCL)
 endif()
 
-if(TARGET plgpu_webgpu)
-  set(all_backends plgpu_webgpu plgpu_metal plgpu_opencl plgpu_cuda_emu)
-
-  plgpu_test(webgpu_gpu_test tests/webgpu_gpu_test.cpp plgpu_webgpu plgpu_metal)
-  target_link_libraries(q4_gemm_gpu_test PRIVATE plgpu_webgpu)  # its WebGPU half
-  target_compile_definitions(q4_gemm_gpu_test PRIVATE PLGPU_TEST_WEBGPU)
-  plgpu_test(dsl_features_gpu_test tests/dsl_features_gpu_test.cpp ${all_backends})  # atomics, scans, sorts, masks, ...
-  plgpu_test(survey_gpu_test tests/survey_gpu_test.cpp ${all_backends})  # kernels/survey.hpp
-  plgpu_test(block_gpu_test tests/block_gpu_test.cpp ${all_backends})  # a whole transformer block
-  plgpu_test(decode_gpu_test tests/decode_gpu_test.cpp ${all_backends})  # decode steps in every weight format
-  plgpu_test(token_loop_gpu_test tests/token_loop_gpu_test.cpp ${all_backends})  # sampling on the GPU, several layers
-  plgpu_test(qwen3_gpu_test tests/qwen3_gpu_test.cpp ${all_backends})  # Qwen3's layer: head dim 128, QK-norm
-
-  # Generate text with Qwen3-0.6B, and time each kernel of one of its tokens.
-  plgpu_program(qwen3 examples/qwen3/qwen3.cpp plgpu_webgpu plgpu_metal plgpu_opencl)
-  plgpu_program(qwen3_profile bench/qwen3_profile.cpp plgpu_webgpu plgpu_metal plgpu_opencl)
-
+if(APPLE AND TARGET plgpu_webgpu)
   plgpu_program(decode_bench bench/decode_bench.cpp plgpu_webgpu plgpu_metal)
   plgpu_program(block_bench bench/block_bench.cpp plgpu_webgpu plgpu_metal)
   plgpu_program(webgpu_bench bench/webgpu_bench.cpp plgpu_webgpu plgpu_metal)  # the same kernels on both

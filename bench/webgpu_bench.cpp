@@ -1,7 +1,7 @@
 // The same plgpu kernels on Metal (MSL) and on WebGPU (WGSL via wgpu-native). Both are timed the same way:
 // wall clock around submitting `repeat` dispatches in one batch and waiting, divided by `repeat`; median over
 // interleaved rounds. Built a second time with PLGPU_BENCH_OPENCL as opencl_bench: the same kernels on the OpenCL
-// runtime (softmax's 1024-thread program skipped: the M1 Pro's OpenCL allows 256).
+// runtime (softmax's 1024-thread program skipped: Apple's OpenCL allows 256).
 #include "bench_util.hpp"
 #include "gemv_harness.hpp"
 #include "row_kernels_harness.hpp"

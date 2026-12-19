@@ -25,8 +25,8 @@
 
 namespace plgpu_kernels {
 
-// P: q, k and v's precision. Half is 35% faster on Metal at head dim 128: half staging and half fragments, with the
-// softmax and accumulation still in float.
+// P: q, k and v's precision. Half makes staging and fragments half the size; the softmax and accumulation stay in
+// float.
 template <Precision P = Precision::f32>
 struct FlashArgsT {
     plgpu::out<precision_t<P>> out;  // [S, heads * HD]: half too when P is (the o GEMM's input)
@@ -59,9 +59,15 @@ FlashArgsT<P> flash_args(const AttentionShape& s, plgpu::out<precision_t<P>> out
             .scale = s.scale()};
 }
 
-template <int BQ, int BK, int HD, int T, Precision P>
+// Prob: the precision of the probabilities in p . v. Halves let CUDA run that product on its tensor cores.
+template <int BQ, int BK, int HD, int T, Precision Prob = Precision::f32, Precision P>
 constexpr void flash_attention_block(plgpu::program<T>& t, const FlashArgsT<P>& p) {
     constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    // Rows that start at multiples of 8 values let CUDA copy blocks of halves 16 bytes at a time.
+    t.require(p.ldq % 8 == 0, "ldq is a multiple of 8");
+    t.require(p.ldk % 8 == 0, "ldk is a multiple of 8");
+    t.require(p.ldv % 8 == 0, "ldv is a multiple of 8");
+    t.require(p.v_col0 % 8 == 0, "v_col0 is a multiple of 8");
     auto q0 = t.program_id(0) * BQ;
     auto head = t.program_id(1);
     auto g = head / p.group;
@@ -80,31 +86,30 @@ constexpr void flash_attention_block(plgpu::program<T>& t, const FlashArgsT<P>& 
         auto pr = plgpu::exp(sc - m_new);
         auto alpha = plgpu::exp(m - m_new);
         return std::tuple{m_new, l * alpha + plgpu::row_sum(pr),
-                          o * alpha + plgpu::dot(pr, v, t.template zeros<float, BQ, HD>())};
+                          o * alpha + plgpu::dot(to_precision<Prob>(pr), v, t.template zeros<float, BQ, HD>())};
     });
     t.store_block(p.out, q0, head * HD, p.ldo, to_precision<P>(o / l));
 }
 
-// The default, the fastest of the configurations measured: 64 queries x 32 keys per step, head size 64, 256 threads (8
-// simdgroups, 8 query rows each, so the register path applies), exactly 32 KB of threadgroup memory. 1.8x the best
-// threadgroup-path configuration (32x16 with 256 threads) and 3x unfused attention at S = 2048.
+// The default, the fastest on Metal: 64 queries x 32 keys per step, head size 64, 256 threads (8 simdgroups, 8 query
+// rows each, so the register path applies), exactly 32 KB of threadgroup memory.
 inline constexpr int kFlashQueries = 64;
 constexpr void flash_attention(plgpu::program<256>& t, const FlashArgs& p) {
     flash_attention_block<kFlashQueries, 32, 64, 256>(t, p);
 }
 
 // WebGPU's default at head dim 64. In WGSL, the default above declares ~42 KB of workgroup memory (WGSL also stages p
-// for p · v), past the 32 KB limit the emitters enforce. 64 queries x 16 keys (29.9 KB) is the fastest within the limit
-// (15-25% faster on WebGPU than the default above). Same kFlashQueries, so dispatch grids don't change.
+// for p · v), past the 32 KB limit the emitters enforce. 64 queries x 16 keys (29.9 KB) is the fastest within the
+// limit. Same kFlashQueries, so dispatch grids don't change.
 constexpr void flash_attention_webgpu(plgpu::program<256>& t, const FlashArgs& p) {
     flash_attention_block<kFlashQueries, 16, 64, 256>(t, p);
 }
 
 // Head dim 128 (Qwen3's prefill). The best configuration differs per backend, so it's a parameter; prefill_block.hpp's
-// kMetalPrefill and kWebGpuPrefill hold the measured choices.
-template <int BQ, int BK, int T, Precision P>
+// PrefillConfigs hold the choices.
+template <int BQ, int BK, int T, Precision P, Precision Prob = Precision::f32>
 constexpr void flash_attention_hd128(plgpu::program<T>& t, const FlashArgsT<P>& p) {
-    flash_attention_block<BQ, BK, 128, T>(t, p);
+    flash_attention_block<BQ, BK, 128, T, Prob>(t, p);
 }
 
 // Other configurations, for the sweeps. 32x16x256 and 16x32x128 convert layouts through threadgroup memory;

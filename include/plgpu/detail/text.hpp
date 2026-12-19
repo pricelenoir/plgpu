@@ -1,9 +1,8 @@
 // plgpu/detail/text.hpp: a growable char buffer for building shader text during constant evaluation.
 //
 // Why not std::string: in GCC 16's constant evaluator, every libstdc++ string operation runs its full generic machinery
-// (local-buffer initialization loops, capacity checks, traits copies) as interpreted steps. Per appended line this
-// buffer measured ~2.7x cheaper, and std::vector<char> ~2.4x more expensive. Emitting text is the entire compile cost
-// of a kernel (tracing is nearly free).
+// (local-buffer initialization loops, capacity checks, traits copies) as interpreted steps, and std::vector<char> is
+// worse. Emitting text is nearly the entire compile cost of a kernel, so the buffer is plain arrays and loops.
 //
 // Usable at runtime too: nothing here is consteval.
 #pragma once

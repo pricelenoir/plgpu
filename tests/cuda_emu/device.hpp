@@ -1,12 +1,12 @@
 // CUDA's execution model on the CPU, force-included when plgpu's emitted CUDA is compiled as host C++ by
-// tests/cuda_emu/runtime.hpp. It lets the same CUDA source that clang compiles to PTX run against the CPU references,
-// since there's no NVIDIA GPU here.
+// tests/cuda_emu/runtime.hpp. It lets the same CUDA source that clang compiles to PTX run against the CPU references on
+// a machine without an NVIDIA GPU.
 //
 // - A block's threads are fibers on one OS thread, switched only at barriers: `__syncthreads()` passes control to the
 //   next thread in order, so between two barriers threads 0, 1, ..., T-1 each run their whole stretch in turn. A
 //   missing barrier is then caught deterministically: a thread reading shared memory before the barrier sees what
-//   earlier threads wrote and nothing from later ones. (OS threads and std::barrier cost ~0.6 ms per barrier at 256
-//   threads; a fiber switch is ~50 ns.)
+//   earlier threads wrote and nothing from later ones. (OS threads with a std::barrier would be far slower
+//   per barrier.)
 // - A warp is 32 consecutive threads: `__shfl_xor_sync` writes each lane's value to an exchange slot, passes control
 //   around the warp, reads its partner's slot, and passes control around again.
 // - Blocks are independent, as in CUDA: they're dealt out to a few OS threads (one fiber set each), and `__shared__`
@@ -40,14 +40,23 @@
 #define __forceinline__ inline
 #define __shared__ static thread_local
 #define __launch_bounds__(...)
+#define __align__(n) __attribute__((aligned(n)))
+#define __CUDA_ARCH__ 800
 
 struct uint3 {
     unsigned int x, y, z;
+};
+struct alignas(8) uint2 {
+    unsigned int x, y;
+};
+struct alignas(16) uint4 {
+    unsigned int x, y, z, w;
 };
 struct alignas(16) float4 {
     float x, y, z, w;
 };
 inline uint3 make_uint3(unsigned int x, unsigned int y, unsigned int z) { return {x, y, z}; }
+inline uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z, unsigned int w) { return {x, y, z, w}; }
 inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 
 inline thread_local uint3 threadIdx, blockIdx, blockDim, gridDim;  // threadIdx is set at every switch
@@ -57,7 +66,9 @@ namespace plgpu_emu {
 // but the C++ headers above may already have declared ucontext_t without that member: leave room for it.
 struct Context {
     ucontext_t c;
+#ifdef __APPLE__
     _STRUCT_MCONTEXT room;
+#endif
 };
 struct Fiber {
     Context context;
@@ -67,7 +78,7 @@ struct Fiber {
 struct Launch {
     std::vector<Fiber> fibers;
     unsigned threads = 0, current = 0;
-    std::uint32_t* exchange = nullptr;  // one shuffle slot per thread
+    std::uint32_t* exchange = nullptr;  // three slots per thread: a shuffle uses one, mma.sync all
     void (*run_block)(void*) = nullptr;
     void* state = nullptr;
     const unsigned* grid = nullptr;
@@ -133,6 +144,27 @@ struct alignas(2) __half {
 inline float __half2float(const __half h) { return static_cast<float>(std::bit_cast<_Float16>(h.x)); }
 inline __half __float2half_rn(const float f) { return {std::bit_cast<unsigned short>(static_cast<_Float16>(f))}; }
 
+namespace plgpu_emu {
+// mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 (PTX ISA, "mma.sync"): c += a b, with a 16x8, b 8x8 and c 16x8
+// spread over the warp. Lane l holds k values 2 (l % 4) and + 1 of a's rows l / 4 and l / 4 + 8 and of b's column l
+// / 4.
+inline void mma(float* c, unsigned a0, unsigned a1, unsigned b) {
+    Launch& l = *launch_state;
+    const unsigned t = l.current, warp = t / 32, lane = t % 32, next = warp * 32 + (lane + 1) % 32;
+    std::uint32_t* slots = l.exchange + std::size_t(warp) * 32 * 3;
+    slots[lane * 3] = a0, slots[lane * 3 + 1] = a1, slots[lane * 3 + 2] = b;
+    switch_to(next);  // every lane has written
+    auto half = [&](unsigned owner, unsigned slot, unsigned k) {
+        const auto bits = static_cast<unsigned short>(slots[(owner * 4 + k / 2) * 3 + slot] >> (k % 2 * 16));
+        return __half2float({bits});
+    };
+    for (unsigned e = 0; e < 4; ++e) {
+        for (unsigned k = 0; k < 8; ++k) c[e] += half(lane / 4, e / 2, k) * half(lane % 4 * 2 + e % 2, 2, k);
+    }
+    switch_to(next);  // every lane has read
+}
+}  // namespace plgpu_emu
+
 inline int atomicAdd(int* p, int v) { return std::atomic_ref<int>(*p).fetch_add(v); }
 inline unsigned int atomicAdd(unsigned int* p, unsigned int v) {
     return std::atomic_ref<unsigned int>(*p).fetch_add(v);
@@ -158,7 +190,7 @@ inline void run_blocks(void (*run_block)(void*), void* state, const unsigned* gr
     constexpr std::size_t kStack = 256 * 1024;  // per thread: emitted kernels keep tiles in per-thread arrays
     Launch l;
     l.fibers = std::vector<Fiber>(threads);
-    std::vector<std::uint32_t> exchange(threads);
+    std::vector<std::uint32_t> exchange(3 * threads);
     l.threads = threads;
     l.exchange = exchange.data();
     l.grid = grid;

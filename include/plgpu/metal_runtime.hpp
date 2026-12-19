@@ -209,7 +209,7 @@ struct Binding {
 
 // Math mode for the Metal compiler (MTLLibrary.h, MTLMathMode). The default is fast: it may reassociate
 // floating-point math, uses faster, less precise versions of functions like exp, and may skip a rounding to half:
-// float(half(a * b)) with half a and b kept the float product on an M1 Pro. Use safe when that rounding matters.
+// float(half(a * b)) with half a and b can keep the float product. Use safe when that rounding matters.
 enum class MathMode : long { safe = 0, relaxed = 1, fast = 2 };
 
 struct CompileOptions {

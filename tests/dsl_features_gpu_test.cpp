@@ -25,7 +25,8 @@
 //     signed zeros) in every 1-D layout, and half staged blocks (masked, transposed, and a stage body rounding to half)
 //     through dot into a half store_block.
 //   - the runtimes: a Groups grid for a kernel that uses only program_id(0), and zero-filled new buffers.
-// The CUDA output runs on a CPU emulator (tests/cuda_emu), and each kernel is also compiled to PTX.
+// Without an NVIDIA GPU, the CUDA output runs on a CPU emulator (tests/cuda_emu), and each kernel is also compiled to
+// PTX.
 #include "backends.hpp"
 #include "gpu_test.hpp"
 
@@ -359,6 +360,23 @@ constexpr void index_sum(plgpu::program<32, 4>& t, const IndexSumArgs& p) {
     auto u = plgpu::cast<unsigned>(t.load(p.x, i));
     auto s = t.for_range(0, p.n, 1, u, [&](auto j, auto c) { return c + plgpu::cast<unsigned>(j); });
     t.store(p.y, i, s + (u & -8) + plgpu::where(u > -100, u, -7));
+}
+
+// Loops that add a tile's sum to a scalar: one sum computed in the loop, one before it.
+struct LoopSumArgs {
+    out<unsigned> y;  // [128] inside, [128] before
+    in<unsigned> x;
+    plgpu::uniform<int> n;
+};
+constexpr void loop_sums(plgpu::program<128>& t, const LoopSumArgs& p) {
+    auto i = t.arange<128>();
+    auto before = plgpu::sum(t.load(p.x, i));
+    auto a = t.for_range(0, p.n, 1, 0u, [&](auto j, auto c) {
+        return c + plgpu::sum(t.load(p.x, plgpu::cast<unsigned>(j) * 128u + i));
+    });
+    auto b = t.for_range(0, p.n, 1, 0u, [&](auto, auto c) { return c + before; });
+    t.store(p.y, i, a + i);
+    t.store(p.y, 128u + i, b + i);
 }
 
 struct CountArgs {
@@ -901,6 +919,24 @@ struct Features : plgpu_test::Backend<KernelT, Device> {
         report("negative literals, index sum", wrong == 0, std::format("{} wrong", wrong));
     }
 
+    void loop_sum() {
+        auto k = load<loop_sums>();
+        if (!k) return;
+        std::vector<unsigned> xv(3 * 128);
+        std::iota(xv.begin(), xv.end(), 5u);
+        auto x = upload(xv);
+        int wrong = 0;
+        for (const int n : {0, 1, 3}) {
+            auto y = upload(std::vector<unsigned>(256));
+            if (!ran(dev.dispatch(*k, {.y = y, .x = x, .n = n}, 1), "loop_sums")) return;
+            const auto got = dev.download(y);
+            const unsigned inside = std::accumulate(xv.begin(), xv.begin() + n * 128, 0u);
+            const unsigned before = std::accumulate(xv.begin(), xv.begin() + 128, 0u) * static_cast<unsigned>(n);
+            for (unsigned i = 0; i < 128; ++i) wrong += (got[i] != inside + i) + (got[128 + i] != before + i);
+        }
+        report("sums added in a loop", wrong == 0, std::format("{} wrong", wrong));
+    }
+
     // Groups{3} must run the same three programs as a count of 3, from the device and in a batch.
     void groups() {
         auto k = load<count_up>();
@@ -1135,7 +1171,7 @@ struct Features : plgpu_test::Backend<KernelT, Device> {
     }
 
     bool run() {
-        if constexpr (!std::same_as<Device, plgpu::webgpu_runtime::Device>) {  // WGSL has no half
+        if constexpr (!plgpu_test::kIsWebGpu<Device>) {  // WGSL has no half
             half_io<256, 1>(5000);
             half_io<256, 4>(4096);
             half_io<32, 1>(1000);
@@ -1194,6 +1230,7 @@ struct Features : plgpu_test::Backend<KernelT, Device> {
         ranges<range_masks_ctx>(false);
         mixed_ranges();
         index_sums();
+        loop_sum();
         masked_fills();
         groups();
         fresh_buffers();

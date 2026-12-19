@@ -60,6 +60,7 @@ kernel void attention_scores(device float* c [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 v17[2][2];
     v17[0][0] = v10[0][0]; v17[0][1] = v10[0][1]; v17[1][0] = v10[1][0]; v17[1][1] = v10[1][1];
+#pragma clang loop unroll(full)
     for (uint kk = 0; kk < 32; kk += 8) {
       simdgroup_float8x8 a_frag[2], b_frag[2];
       simdgroup_load(a_frag[0], v13 + ((sg / 2) * 16 + 8 * 0) * 32 + kk, 32); simdgroup_load(a_frag[1], v13 + ((sg / 2) * 16 + 8 * 1) * 32 + kk, 32);

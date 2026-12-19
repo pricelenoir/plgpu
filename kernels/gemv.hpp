@@ -107,10 +107,9 @@ constexpr plgpu::value dequant(Program& t, const Args& p, const plgpu::value& i,
 inline constexpr int kGemvBlock = 2048;  // gemv: one chunk of 8 contiguous weights per thread per step (256 threads)
 
 // The body: one program per output row. Each thread accumulates its share of the row in a tile carry; one reduction
-// gives the dot product. Two loops: whole tiles first, with no masks (masking every load cost ~1.5x for q4), then at
-// most one masked tile for the row's tail. The second loop continues the first one's carry.
-// program<T, 8>: each thread holds 8 contiguous positions, so w, x and the q4 bytes load as packed vectors and each
-// scale once per chunk.
+// gives the dot product. Two loops: whole tiles first, with no masks (a masked load costs a select per element), then
+// at most one masked tile for the row's tail. The second loop continues the first one's carry. program<T, 8>: each
+// thread holds 8 contiguous positions, so w, x and the q4 bytes load as packed vectors and each scale once per chunk.
 template <Format F, int Threads, int Block>
 constexpr void gemv_rows(plgpu::program<Threads, 8>& t, const GemvArgs<F>& p) {
     auto row = t.program_id();
@@ -138,22 +137,20 @@ constexpr void gemv(plgpu::program<256, 8>& t, const GemvArgs<F>& p) {
 //
 // One simdgroup (32 threads) per program, R output rows per program. Why:
 // * A reduction inside one simdgroup is a single simd_sum, in registers: no threadgroup memory, no barrier. With
-//   128-thread programs, each row pays a two-barrier threadgroup reduction, and the quantized GEMVs ran at the same
-//   ~25-30% of bandwidth whatever their byte count.
+//   128-thread programs, each row would pay a two-barrier threadgroup reduction, which costs more than reading the
+//   row's weights.
 // * R rows per program: each 256-wide x tile is loaded once and reused for R rows, R rows' weight loads are in flight
-//   together, and the fixed per-program cost (launch, x loads, the reduction) is shared. Measured (past the
-//   system-level cache): q4 rises from 58% to 73-81% of bandwidth at R = 2; f32/bf16/q8 are best at R = 1-2.
+//   together, and the fixed per-program cost (launch, x loads, the reduction) is shared.
 // The R accumulators are a tuple carry, unrolled during tracing: R independent tiles of 256, 8 per thread.
 inline constexpr int kGemvDecodeBlock = 256;  // one 8-wide chunk per thread per row per step (32 threads x 8)
-// R = 2 for every format: R = 4 measured equal or 2-8% slower at every decode shape, lm_head included, since a 1024-row
-// GEMV then gets only 256 programs. One R for every format and backend keeps one kernel source.
+// R = 2 for every format: with R = 4, a 1024-row GEMV gets only 256 programs, too few to fill the GPU. One R for every
+// format and backend keeps one kernel source.
 template <Format F>
 inline constexpr int kDecodeRows = 2;
 
 // q4 sweeps 512 columns per step (16 weights per thread, two 8-wide loads per row) and reduces each row's products to a
-// scalar every step, so the loop carries R + 1 floats instead of R + 1 tiles. Alone at 256 MB, that's 5-11% faster than
-// tile 256 with tile carries. Tile 1024 is slower either way: 4.5x with tile carries (32-wide per-thread arrays carried
-// across the loop), 15% with scalar ones.
+// scalar every step, so the loop carries R + 1 floats instead of R + 1 tiles: wide per-thread arrays are slow to
+// carry across a loop.
 template <Format F>
 inline constexpr bool kScalarCarries = F == Format::q4;
 template <Format F>
@@ -268,9 +265,8 @@ constexpr void gemv_decode(plgpu::program<32, 8>& t, const GemvArgs<F>& p) {
 // decode_block.hpp). rstd = rsqrt(mean x^2 + eps) is one number per vector, so W (x * rstd * g) = rstd * (W' x): each
 // program sums x^2 in the same sweep that loads x for its dot products (one FMA per element on a tile it already
 // holds) and scales its results at the end. No normalization dispatch, no normalized buffer.
-// Why fold g rather than multiply by it in the kernel (measured): every program would recompute x * g, which sits in a
-// latency-bound GEMV's dependency chain. In-kernel x * g makes the gate/up GEMV 9 us slower (34 -> 43 us, q4), more
-// than a separate rms_norm dispatch costs (3.7 us).
+// Why fold g rather than multiply by it in the kernel: every program would recompute x * g, in a latency-bound GEMV's
+// dependency chain, which costs more than a separate rms_norm dispatch.
 template <Format F>
 struct GemvNormArgs {
     plgpu::out<float> y;        // [n]
@@ -294,7 +290,7 @@ constexpr void gemv_norm(plgpu::program<32, 8>& t, const GemvNormArgs<F>& p) {
 // interleaved at load time (interleave_gate_up in decode_block.hpp), gate row i at row 2i and up row i at 2i + 1, so
 // one 2-row program computes exactly one (gate, up) pair and applies SwiGLU in its store. Nothing is recomputed per
 // program, unlike computing silu_mul in the *next* GEMV's input (every down-projection program would redo all 3072
-// silus: measured 7 us slower than a separate silu_mul dispatch). n = rows of W = 2 * outputs.
+// silus). n = rows of W = 2 * outputs.
 template <Format F>
 constexpr void gemv_norm_swiglu(plgpu::program<32, 8>& t, const GemvNormArgs<F>& p) {
     static_assert(kDecodeRows<F> == 2, "gemv_norm_swiglu pairs a gate row with its up row: 2 rows per program");

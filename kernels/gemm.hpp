@@ -45,7 +45,7 @@ constexpr void gemm(plgpu::program<Threads>& t, const GemmArgs& p) {
     t.store_block(p.c, row0, col0, p.n, acc);
 }
 
-// P: the precision of both inputs (half A as well as W was 3-8% faster on Metal). C is f32.
+// P: the precision of both inputs. C is f32.
 template <Precision P>
 struct GemmWtArgs {
     plgpu::out<float> c;          // [m, n]
@@ -57,17 +57,35 @@ struct GemmWtArgs {
 };
 
 // C = A · Wᵀ. W's blocks are staged in memory order and transposed by simdgroup_load.
+// Grid: x over row blocks, y over column blocks. GPUs tend to start programs along x first, and the programs of one
+// column block read the same part of W, the larger matrix: run together, they find it in the cache.
 template <int BM, int BN, int BK, int Threads, Precision P>
 constexpr void gemm_wt(plgpu::program<Threads>& t, const GemmWtArgs<P>& p) {
     require_whole_blocks<BM, BN, BK>(t, p);
-    auto row0 = t.program_id(1) * BM;
-    auto col0 = t.program_id(0) * BN;
+    auto row0 = t.program_id(0) * BM;
+    auto col0 = t.program_id(1) * BN;
     auto acc = t.for_range(0, p.k, BK, t.template zeros<float, BM, BN>(), [&](auto k0, auto acc) {
         auto a = t.template load_block<BM, BK>(p.a, row0, k0, p.k);
         auto w = t.template load_block_transposed<BK, BN>(p.w, col0, k0, p.k);  // (kk, j) = W[col0 + j, k0 + kk]
         return plgpu::dot(a, w, acc);
     });
     t.store_block(p.c, row0, col0, p.n, acc);
+}
+
+// gemm_wt with W stored as panels: BN rows of W at a time, transposed, so each program's whole share of W is one
+// contiguous run of memory. W[j, kk] is at (j / BN * k + kk) * BN + j % BN. Faster than rows on Metal, where
+// copying W is the largest cost next to the multiplies themselves.
+template <int BM, int BN, int BK, int Threads, Precision P>
+constexpr void gemm_panels(plgpu::program<Threads>& t, const GemmWtArgs<P>& p) {
+    require_whole_blocks<BM, BN, BK>(t, p);
+    auto row0 = t.program_id(0) * BM;
+    auto panel = t.program_id(1);
+    auto acc = t.for_range(0, p.k, BK, t.template zeros<float, BM, BN>(), [&](auto k0, auto acc) {
+        auto a = t.template load_block<BM, BK>(p.a, row0, k0, p.k);
+        auto w = t.template load_block<BK, BN>(p.w, panel * p.k + k0, 0, BN);
+        return plgpu::dot(a, w, acc);
+    });
+    t.store_block(p.c, row0, panel * BN, p.n, acc);
 }
 
 }  // namespace plgpu_kernels

@@ -79,8 +79,8 @@ struct OnlyNth {
 };
 
 // Forwards every dispatch except the `skip`-th: step time minus this is dispatch `skip`'s cost *in context*, with the
-// clocks and caches of a full step. "Alone" timings of small DRAM-bound dispatches overstated them up to 3x once 50
-// identical ones ran back to back.
+// clocks and caches of a full step. Timed alone, back to back, small DRAM-bound dispatches look slower than they
+// are.
 struct AllBut {
     using Groups = mr::Device::Groups;
     mr::Device::Batch& b;

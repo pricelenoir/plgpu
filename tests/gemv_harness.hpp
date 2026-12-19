@@ -3,11 +3,10 @@
 #pragma once
 
 #include "gpu_test.hpp"
+#include "runtimes.hpp"
 
 #include "../kernels/gemv.hpp"
 #include "../kernels/quantize.hpp"
-
-#include <plgpu/metal_runtime.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +20,6 @@
 namespace plgpu_test {
 
 using plgpu_kernels::Format;
-namespace mr = plgpu::metal_runtime;
 
 // unsigned char: #embed yields byte values 0..255.
 inline constexpr unsigned char kGemvHandwrittenBytes[] = {
@@ -60,6 +58,7 @@ std::vector<float> dequantize(const HostWeights<F>& h, std::size_t count) {
     return out;
 }
 
+#ifdef PLGPU_HAVE_METAL
 // One weight matrix in format F, on the Metal GPU, plus its dequantized values.
 template <Format F>
 struct Weights {
@@ -77,6 +76,7 @@ Weights<F> make_weights(const mr::Device& dev, int n, int k, unsigned seed) {
     std::copy(h.scales.begin(), h.scales.end(), out.scales.span().begin());
     return out;
 }
+#endif
 
 // The error of y = W · x: a matmul with one column.
 inline double gemv_error(std::span<const float> y, std::span<const float> w, std::span<const float> x, int n, int k) {

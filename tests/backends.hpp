@@ -1,21 +1,14 @@
-// Running one test on every runtime: Metal, WebGPU, OpenCL and, when the build links it, the CUDA emulator.
+// Running one test on every runtime the program links.
 #pragma once
 
 #include "gpu_test.hpp"
-
-#include <plgpu/metal_runtime.hpp>
-#include <plgpu/opencl_runtime.hpp>
-#include <plgpu/webgpu_runtime.hpp>
+#include "runtimes.hpp"
 
 #include <optional>
 #include <print>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#ifdef PLGPU_CUDA_EMU_CXX
-#include "cuda_emu/runtime.hpp"
-#endif
 
 namespace plgpu_test {
 
@@ -55,12 +48,22 @@ struct Backend {
 // test<KernelT>(backend name, device) on each runtime, KernelT being its kernel type. True if every call returned true.
 template <class Test>
 bool on_every_backend(Test test) {
-    namespace mr = plgpu::metal_runtime;
+    bool ok = true;
+#ifdef PLGPU_HAVE_METAL
+    ok &= test.template operator()<mr::Kernel>("Metal", unwrap(mr::Device::create(), "Metal device"));
+#endif
+#ifdef PLGPU_HAVE_WEBGPU
     namespace wr = plgpu::webgpu_runtime;
-    namespace cr = plgpu::opencl_runtime;
-    bool ok = test.template operator()<mr::Kernel>("Metal", unwrap(mr::Device::create(), "Metal device"));
     ok &= test.template operator()<wr::Kernel>("WebGPU", unwrap(wr::Device::create(), "WebGPU device"));
+#endif
+#ifdef PLGPU_HAVE_OPENCL
+    namespace cr = plgpu::opencl_runtime;
     ok &= test.template operator()<cr::Kernel>("OpenCL", unwrap(cr::Device::create(), "OpenCL device"));
+#endif
+#ifdef PLGPU_HAVE_CUDA
+    namespace cu = plgpu::cuda_runtime;
+    ok &= test.template operator()<cu::Kernel>("CUDA", unwrap(cu::Device::create(), "CUDA device"));
+#endif
 #ifdef PLGPU_CUDA_EMU_CXX
     namespace ce = plgpu::cuda_emu;  // the CUDA output, compiled to PTX and run on a CPU emulator
     ok &= test.template operator()<ce::Kernel>("CUDA (emulator)", unwrap(ce::Device::create(), "CUDA emulator"));

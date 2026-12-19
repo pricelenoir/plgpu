@@ -121,10 +121,10 @@ struct WgslSources {
     consteval const char* best() const { return subgroups ? subgroups : plain; }
 };
 // Each emission is its own variable template, so each is a separate constant evaluation with its own
-// -fconstexpr-ops-limit budget (the limit is per evaluation): emitting the base and _aligned modules in one evaluation
-// exceeded it for the decode GEMVs. The _aligned entry point is a separate, self-contained module rather than appended
-// to the base one: concatenating the two ~25 KB texts as constexpr std::strings cost ~0.45 s per kernel. D: the same
-// emission spelled as OpenCL C or CUDA C++, in `plain`.
+// -fconstexpr-ops-limit budget (the limit is per evaluation): the base and _aligned modules of a
+// large kernel exceed it in one evaluation. The _aligned entry point is a separate, self-contained module rather than
+// appended to the base one: concatenating two large texts during constant evaluation is slow. D: the same emission
+// spelled as OpenCL C or CUDA C++, in `plain`.
 template <auto Kernel, bool Aligned, wgsl_emit::Dialect D = wgsl_emit::Dialect::wgsl>
 consteval WgslSources emit_wgsl_part() {
     msl::check_layouts<args_of<Kernel>>();
@@ -197,7 +197,7 @@ consteval const char* compile() {
         constexpr detail::WgslSources s = detail::kWgslPart<Kernel, false, wgsl_emit::Dialect::opencl>;
         static_assert(!s.error, detail::error_text<Kernel>(s.error));
         return s.plain;
-    } else if constexpr (std::same_as<Backend, cuda>) {  // untested on NVIDIA hardware
+    } else if constexpr (std::same_as<Backend, cuda>) {
         constexpr detail::WgslSources s = detail::kWgslPart<Kernel, false, wgsl_emit::Dialect::cuda>;
         static_assert(!s.error, detail::error_text<Kernel>(s.error));
         return s.plain;

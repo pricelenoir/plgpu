@@ -1,4 +1,4 @@
-// A whole transformer block, 14 plgpu dispatches in one submission, on Metal and on WebGPU, against a
+// A whole transformer block, 14 plgpu dispatches in one submission, on every runtime, against a
 // double-precision CPU reference. Every intermediate tensor is checked, which also tests each new kernel (rope via q/k,
 // bgemm via scores and attn, causal_softmax via probs, add via h and y) in place.
 //
@@ -13,13 +13,12 @@
 #include <print>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace {
 
 using namespace plgpu_test;
 namespace k = plgpu_kernels;
-namespace mr = plgpu::metal_runtime;
-namespace wr = plgpu::webgpu_runtime;
 
 constexpr double kTolerance = 1e-4;
 
@@ -73,43 +72,24 @@ int main() {
     const RefBlock ref = reference_block(host);
     std::println("CPU reference: {:.1f} s",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    const auto md = unwrap(mr::Device::create(), "Metal device");
-    const auto wd = unwrap(wr::Device::create(), "WebGPU device");
-    auto unfused = [](auto& batch, const auto& kernels, const auto& buffers) {
-        return k::encode_block(batch, kernels, buffers);
-    };
-    bool ok = run_backend<mr::Kernel>("Metal", md, host, ref, unfused);
-    ok &= run_backend<wr::Kernel>("WebGPU", wd, host, ref, unfused);
-    // Metal with flash attention.
-    const auto flash = unwrap(md.load<k::flash_attention>(), "flash");
-    ok &= run_backend<mr::Kernel>("Metal+flash", md, host, ref,
-                                  [&](auto& batch, const auto& kernels, const auto& buffers) {
-                                      return k::encode_block_flash(batch, kernels, buffers, flash);
-                                  });
-    // WebGPU with flash attention through WGSL's rows layout, in its own configuration.
-    const auto wflash = unwrap(wd.load<k::flash_attention_webgpu>(), "WebGPU flash");
-    ok &= run_backend<wr::Kernel>("WebGPU+flash", wd, host, ref,
-                                  [&](auto& batch, const auto& kernels, const auto& buffers) {
-                                      return k::encode_block_flash(batch, kernels, buffers, wflash);
-                                  });
-    namespace cr = plgpu::opencl_runtime;
-    const auto cd = unwrap(cr::Device::create(), "OpenCL device");
-    ok &= run_backend<cr::Kernel>("OpenCL", cd, host, ref, unfused);
-    const auto cflash = unwrap(cd.load<k::flash_attention_webgpu>(),
-                               "OpenCL flash");  // WebGPU's configuration: rows layout, 256 threads
-    ok &= run_backend<cr::Kernel>("OpenCL+flash", cd, host, ref,
-                                  [&](auto& batch, const auto& kernels, const auto& buffers) {
-                                      return k::encode_block_flash(batch, kernels, buffers, cflash);
-                                  });
-#ifdef PLGPU_CUDA_EMU_CXX
-    namespace ce = plgpu::cuda_emu;  // The CUDA output, compiled to PTX and run on a CPU emulator
-    const auto ed = unwrap(ce::Device::create(), "CUDA emulator");
-    ok &= run_backend<ce::Kernel>("CUDA (emulator)", ed, host, ref, unfused);
-    const auto eflash = unwrap(ed.load<k::flash_attention_webgpu>(), "CUDA flash");
-    ok &= run_backend<ce::Kernel>("CUDA (emulator)+flash", ed, host, ref,
-                                  [&](auto& batch, const auto& kernels, const auto& buffers) {
-                                      return k::encode_block_flash(batch, kernels, buffers, eflash);
-                                  });
-#endif
+    const bool ok = on_every_backend([&]<template <auto> class KernelT>(const char* name, const auto& dev) {
+        bool ok = run_backend<KernelT>(name, dev, host, ref, [](auto& batch, const auto& kernels, const auto& buffers) {
+            return k::encode_block(batch, kernels, buffers);
+        });
+        // With flash attention, in the backend's own configuration.
+        constexpr auto kFlash = [] {
+            if constexpr (kIsMetal<std::remove_cvref_t<decltype(dev)>>) {
+                return k::flash_attention;
+            } else {
+                return k::flash_attention_webgpu;
+            }
+        }();
+        const auto flash = unwrap(dev.template load<kFlash>(), "flash attention");
+        ok &= run_backend<KernelT>((std::string(name) + "+flash").c_str(), dev, host, ref,
+                                   [&](auto& batch, const auto& kernels, const auto& buffers) {
+                                       return k::encode_block_flash(batch, kernels, buffers, flash);
+                                   });
+        return ok;
+    });
     return finish(ok);
 }

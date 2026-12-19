@@ -1,4 +1,4 @@
-// Decode, one token per step, on Metal and WebGPU, in every weight format (iterated by reflection).
+// Decode, one token per step, on every runtime, in every weight format (iterated by reflection).
 //
 // The check is exact by construction: with causal attention, decoding tokens 0..P-1 one at a time computes the same
 // thing as row t of the prefill block over the same inputs. So step t's output is compared with row t of the block's
@@ -23,8 +23,6 @@ namespace {
 
 using namespace plgpu_test;
 namespace k = plgpu_kernels;
-namespace mr = plgpu::metal_runtime;
-namespace wr = plgpu::webgpu_runtime;
 using S = BlockShape;
 
 constexpr int kSteps = 64;
@@ -159,27 +157,14 @@ bool run_backend(const char* name, const Device& dev, const Quantized<F>& q, con
 
 int main() {
     const HostBlock host = make_host_block();
-    const auto md = unwrap(mr::Device::create(), "Metal device");
-    const auto wd = unwrap(wr::Device::create(), "WebGPU device");
-    namespace cr = plgpu::opencl_runtime;
-    const auto cd = unwrap(cr::Device::create(), "OpenCL device");
     bool ok = true;
     template for (constexpr auto e : kFormats) {
         constexpr Format F = [:e:];
         const Quantized<F> q = quantize_block<F>(host);
         const RefBlock ref = reference_block(q.dequantized);
-        ok &= run_backend<mr::Kernel, F>("Metal", md, q, ref, q.dequantized);
-        ok &= run_backend<wr::Kernel, F>("WebGPU", wd, q, ref, q.dequantized);
-        ok &= run_backend<cr::Kernel, F>("OpenCL", cd, q, ref, q.dequantized);
+        ok &= on_every_backend([&]<template <auto> class KernelT>(const char* name, const auto& dev) {
+            return run_backend<KernelT, F>(name, dev, q, ref, q.dequantized);
+        });
     }
-#ifdef PLGPU_CUDA_EMU_CXX
-    namespace ce = plgpu::cuda_emu;  // The CUDA output, compiled to PTX and run on a CPU emulator
-    const auto ed = unwrap(ce::Device::create(), "CUDA emulator");
-    template for (constexpr auto e : kFormats) {
-        constexpr Format F = [:e:];
-        const Quantized<F> q = quantize_block<F>(host);
-        ok &= run_backend<ce::Kernel, F>("CUDA (emulator)", ed, q, reference_block(q.dequantized), q.dequantized);
-    }
-#endif
     return finish(ok);
 }

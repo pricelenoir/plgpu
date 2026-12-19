@@ -6,13 +6,14 @@
 // and wait (timestamp queries are optional there), so its token numbers include the CPU's encode and submit.
 // --no-bounds-checks (with --webgpu) turns off naga's runtime bounds checks, to measure their share. That's undefined
 // behavior on any out-of-bounds access: a measurement, not a configuration.
-// --opencl profiles q4 and bf16 on the OpenCL runtime, also wall clock, with the CLI's half configuration.
-// Run: build/default/qwen3_profile third_party/qwen3-0.6b [--webgpu [--no-bounds-checks] | --opencl]
+// --cuda profiles every format on the CUDA runtime, also wall clock. --opencl profiles q4 and bf16 on the OpenCL
+// runtime, also wall clock, with the CLI's half configuration.
+// --no-subgroups (with --webgpu) reduces through workgroup memory instead of subgroup operations.
+// Run: build/default/qwen3_profile third_party/qwen3-0.6b [--webgpu [--no-bounds-checks] [--no-subgroups] | --opencl |
+// --cuda]. Without a flag it uses the first runtime of Metal and CUDA that the build has.
 #include "bench_util.hpp"
 
-#include <plgpu/metal_runtime.hpp>
-#include <plgpu/webgpu_runtime.hpp>
-#include <plgpu/opencl_runtime.hpp>
+#include "runtimes.hpp"
 
 #include "../examples/qwen3/model.hpp"
 #include "../kernels/prefill_block.hpp"
@@ -21,9 +22,6 @@
 
 using namespace plgpu_bench;
 namespace k = plgpu_kernels;
-namespace mr = plgpu::metal_runtime;
-namespace wr = plgpu::webgpu_runtime;
-namespace cr = plgpu::opencl_runtime;
 using S = qwen3::Shape;
 
 // Forwards every dispatch except those of the kernel named `skip` ("" skips none).
@@ -39,24 +37,28 @@ struct Skip {
         if (names) names->emplace_back(name);
         return name == skip ? std::expected<void, std::string>{} : b.dispatch(kernel, args, n);
     }
+#ifdef PLGPU_HAVE_METAL
     template <auto K, bool C, class Count>
-    std::expected<void, std::string> dispatch(const mr::Kernel<K, C>& kernel, const plgpu::args_of<K>& args, Count n) {
+    std::expected<void, std::string> dispatch(const plgpu::metal_runtime::Kernel<K, C>& kernel,
+                                              const plgpu::args_of<K>& args, Count n) {
         return forward<K>(kernel, args, n);
     }
-    template <auto K, class Count>
-    std::expected<void, std::string> dispatch(const wr::Kernel<K>& kernel, const plgpu::args_of<K>& args, Count n) {
-        return forward<K>(kernel, args, n);
-    }
-    template <auto K, class Count>
-    std::expected<void, std::string> dispatch(const cr::Kernel<K>& kernel, const plgpu::args_of<K>& args, Count n) {
+#endif
+    template <template <auto> class KernelT, auto K, class Count>
+        requires(!plgpu_test::kIsMetal<Device>)
+    std::expected<void, std::string> dispatch(const KernelT<K>& kernel, const plgpu::args_of<K>& args, Count n) {
         return forward<K>(kernel, args, n);
     }
 };
 
-// Metal: the command buffer's GPU time; WebGPU and OpenCL: wall clock around submit and wait.
-double seconds_of(const mr::DispatchTiming& t) { return t.gpu_seconds; }
-double seconds_of(const wr::DispatchTiming& t) { return t.seconds; }
-double seconds_of(const cr::DispatchTiming& t) { return t.seconds; }
+// Metal: the command buffer's GPU time; the others: wall clock around submit and wait.
+double seconds_of(const auto& t) {
+    if constexpr (requires { t.gpu_seconds; }) {
+        return t.gpu_seconds;
+    } else {
+        return t.seconds;
+    }
+}
 
 constexpr int kTokens = 32, kPos = 400, kPrompt = 376;
 
@@ -100,11 +102,8 @@ void breakdown(const Device& dev, const char* what, Encode&& encode, double per,
     }
 }
 
-template <k::Format F, template <auto> class KernelT, class Device>
+template <k::Format F, template <auto> class KernelT, k::PrefillConfig kP, class Device>
 void profile(const Device& dev, const char* dir) {
-    constexpr k::PrefillConfig kP = std::same_as<Device, mr::Device>   ? k::kMetalPrefill
-                                    : std::same_as<Device, cr::Device> ? k::kOpenClPrefill
-                                                                       : k::kWebGpuPrefill;
     auto kn = or_die(k::load_token_kernels<KernelT, F, S, kP.kv_cache>(dev));
     auto pk = or_die(k::load_prefill_kernels<KernelT, F, S, kP>(dev));
     auto m = or_die(qwen3::load<F, kP.kv_cache>(dev, dir, kPos + kTokens + 1));
@@ -133,26 +132,53 @@ void profile(const Device& dev, const char* dir) {
 }
 
 int main(int argc, char** argv) {
-    const bool webgpu = argc >= 3 && std::string_view(argv[2]) == "--webgpu";
-    const bool opencl = argc == 3 && std::string_view(argv[2]) == "--opencl";
-    const bool unchecked = argc == 4 && std::string_view(argv[3]) == "--no-bounds-checks";
-    if (argc != 2 && !opencl && !(webgpu && (argc == 3 || unchecked))) {
-        die("usage: qwen3_profile <model dir> [--webgpu [--no-bounds-checks] | --opencl]");
+    using k::Format;
+    const std::string_view backend = argc > 2 ? argv[2] : "";
+    bool unchecked = false, subgroups = true, bad = argc < 2 || (argc > 3 && backend != "--webgpu");
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view flag = argv[i];
+        unchecked |= flag == "--no-bounds-checks";
+        subgroups &= flag != "--no-subgroups";
+        bad |= flag != "--no-bounds-checks" && flag != "--no-subgroups";
     }
-    if (opencl) {
+#ifdef PLGPU_HAVE_METAL
+    if (!bad && backend.empty()) {
+        namespace mr = plgpu::metal_runtime;
+        const auto dev = or_die(mr::Device::create());
+        profile<Format::q4, mr::Kernel, k::kMetalPrefill>(dev, argv[1]);
+        profile<Format::q8, mr::Kernel, k::kMetalPrefill>(dev, argv[1]);
+        profile<Format::bf16, mr::Kernel, k::kMetalPrefill>(dev, argv[1]);
+        return 0;
+    }
+#endif
+#ifdef PLGPU_HAVE_CUDA
+    if (!bad && (backend.empty() || backend == "--cuda")) {
+        namespace cu = plgpu::cuda_runtime;
+        const auto dev = or_die(cu::Device::create());
+        profile<Format::q4, cu::Kernel, k::kCudaPrefill>(dev, argv[1]);
+        profile<Format::q8, cu::Kernel, k::kCudaPrefill>(dev, argv[1]);
+        profile<Format::bf16, cu::Kernel, k::kCudaPrefill>(dev, argv[1]);
+        return 0;
+    }
+#endif
+#ifdef PLGPU_HAVE_OPENCL
+    if (!bad && backend == "--opencl") {
+        namespace cr = plgpu::opencl_runtime;
         const auto dev = or_die(cr::Device::create());
-        profile<k::Format::q4, cr::Kernel>(dev, argv[1]);
-        profile<k::Format::bf16, cr::Kernel>(dev, argv[1]);
+        profile<Format::q4, cr::Kernel, k::kOpenClPrefill>(dev, argv[1]);
+        profile<Format::bf16, cr::Kernel, k::kOpenClPrefill>(dev, argv[1]);
         return 0;
     }
-    if (webgpu) {
-        const auto dev = or_die(wr::Device::create({.bounds_checks = !unchecked}));
-        profile<k::Format::q4, wr::Kernel>(dev, argv[1]);
-        profile<k::Format::bf16, wr::Kernel>(dev, argv[1]);
+#endif
+#ifdef PLGPU_HAVE_WEBGPU
+    if (!bad && backend == "--webgpu") {
+        namespace wr = plgpu::webgpu_runtime;
+        const auto dev = or_die(wr::Device::create({.subgroups = subgroups, .bounds_checks = !unchecked}));
+        profile<Format::q4, wr::Kernel, k::kWebGpuPrefill>(dev, argv[1]);
+        profile<Format::bf16, wr::Kernel, k::kWebGpuPrefill>(dev, argv[1]);
         return 0;
     }
-    const auto dev = or_die(mr::Device::create());
-    profile<k::Format::q4, mr::Kernel>(dev, argv[1]);
-    profile<k::Format::q8, mr::Kernel>(dev, argv[1]);
-    profile<k::Format::bf16, mr::Kernel>(dev, argv[1]);
+#endif
+    die("usage: qwen3_profile <model dir> [--webgpu [--no-bounds-checks] [--no-subgroups] | --opencl | --cuda], with a "
+        "backend this build has");
 }

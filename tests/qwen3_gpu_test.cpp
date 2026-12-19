@@ -1,4 +1,4 @@
-// Qwen3's decode layer (head dim 128, per-head QK-norm, RoPE theta 1e6) on Metal and WebGPU vs. a double-precision CPU
+// Qwen3's decode layer (head dim 128, per-head QK-norm, RoPE theta 1e6) on every runtime vs. a double-precision CPU
 // reference of Hugging Face's Qwen3DecoderLayer. 2 layers with random weights, f32, 8 steps; each step's output must be
 // within max |gpu - ref| / max |ref| <= 1e-4 (the decode test's metric).
 // The reference reads the checkpoint-form weights (LayerWeights), so the load-time preparation (stacking, norm folding,
@@ -6,7 +6,7 @@
 // The prefill (prefill_block.hpp) of prompts of 1, 40, 64 and 100 rows, f32 and q4, against the same rows run through
 // the decode step one at a time: the last row's output and both KV caches at positions < P, <= 1e-4. Also with half
 // weight scratch on Metal, <= 1e-3 (rounding each weight to half: ~2e-4 per GEMM); half flash attention inputs bring it
-// to ~6-7e-4. Half KV caches and the half prefill (WebGPU's shapes) run on OpenCL and the CUDA emulator too.
+// to ~6-7e-4. Half KV caches and the half prefill (WebGPU's shapes) run on OpenCL and CUDA too.
 #include "backends.hpp"
 #include "block_harness.hpp"
 #include "gpu_test.hpp"
@@ -19,6 +19,7 @@
 #include <print>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -26,8 +27,6 @@ namespace {
 using plgpu_test::unwrap;
 
 namespace k = plgpu_kernels;
-namespace mr = plgpu::metal_runtime;
-namespace wr = plgpu::webgpu_runtime;
 using S = qwen3::Shape;
 constexpr auto F = k::Format::f32;
 constexpr int kLayers = 2, kSteps = 8;
@@ -197,9 +196,11 @@ bool run(const char* name, const Device& dev) {
 // ---- Prefill vs. the decode step ----
 
 // C: the prefill configuration under test. Metal also runs an f32 one, to separate half rounding from the rest.
-constexpr k::PrefillConfig kMetalF32{k::Precision::f32, 32, 16, 128, 16, 256, k::Precision::f32};
-// WebGPU's shapes with half weights, attention inputs and KV caches, for OpenCL and CUDA.
-constexpr k::PrefillConfig kPortableHalf{k::Precision::f16, 16, 16, 256, 32, 128, k::Precision::f16};
+constexpr k::PrefillConfig kMetalF32{k::Precision::f32, 32, 16, 128, 64, 16, 256, k::WeightLayout::rows,
+                                     k::Precision::f32};
+// WebGPU's shapes with half weights (as panels), attention inputs and KV caches, for OpenCL and CUDA.
+constexpr k::PrefillConfig kPortableHalf{k::Precision::f16, 16, 16, 256, 64, 32, 128, k::WeightLayout::panels,
+                                         k::Precision::f16};
 
 template <k::Format Fmt, template <auto> class KernelT, k::PrefillConfig C, class Device>
 bool run_prefill(const char* name, const Device& dev) {
@@ -278,7 +279,7 @@ bool run_prefill(const char* name, const Device& dev) {
                         gc.push_back(c[std::size_t(d) * k::kDecodeMaxLen + std::size_t(j)]);
                     }
                 }
-                worst = std::max(worst, plgpu_test::max_scaled_error(ga, gc));
+                worst = plgpu_test::worse(worst, plgpu_test::max_scaled_error(ga, gc));
             }
         }
         // Half: the caches compared are each rounded to half from slightly different f32 values, and a one-ulp flip is
@@ -297,33 +298,25 @@ bool run_prefill(const char* name, const Device& dev) {
 }  // namespace
 
 int main() {
-    const auto md = unwrap(mr::Device::create(), "Metal device");
-    const auto wd = unwrap(wr::Device::create(), "WebGPU device");
-    bool ok = run<mr::Kernel>("Metal", md);
-    ok &= run<mr::Kernel, k::Precision::f16>("Metal", md);
-    ok &= run<wr::Kernel>("WebGPU", wd);
-    ok &= run_prefill<k::Format::f32, mr::Kernel, kMetalF32>("Metal", md);
-    ok &= run_prefill<k::Format::q4, mr::Kernel, kMetalF32>("Metal", md);
-    ok &= run_prefill<k::Format::f32, mr::Kernel, k::kMetalPrefill>("Metal", md);
-    ok &= run_prefill<k::Format::q4, mr::Kernel, k::kMetalPrefill>("Metal", md);
-    ok &= run_prefill<k::Format::f32, wr::Kernel, k::kWebGpuPrefill>("WebGPU", wd);
-    ok &= run_prefill<k::Format::q4, wr::Kernel, k::kWebGpuPrefill>("WebGPU", wd);
-    namespace cr = plgpu::opencl_runtime;
-    const auto cd = unwrap(cr::Device::create(), "OpenCL device");
-    ok &= run<cr::Kernel>("OpenCL", cd);
-    ok &= run<cr::Kernel, k::Precision::f16>("OpenCL", cd);
-    ok &= run_prefill<k::Format::f32, cr::Kernel, k::kWebGpuPrefill>("OpenCL", cd);  // f32, 256-thread flash
-    ok &= run_prefill<k::Format::q4, cr::Kernel, k::kWebGpuPrefill>("OpenCL", cd);
-    ok &= run_prefill<k::Format::f32, cr::Kernel, kPortableHalf>("OpenCL", cd);
-    ok &= run_prefill<k::Format::q4, cr::Kernel, kPortableHalf>("OpenCL", cd);
-#ifdef PLGPU_CUDA_EMU_CXX
-    namespace ce = plgpu::cuda_emu;  // The CUDA output, compiled to PTX and run on a CPU emulator
-    const auto ed = unwrap(ce::Device::create(), "CUDA emulator");
-    ok &= run<ce::Kernel>("CUDA (emulator)", ed);
-    ok &= run<ce::Kernel, k::Precision::f16>("CUDA (emulator)", ed);
-    ok &= run_prefill<k::Format::q4, ce::Kernel, kPortableHalf>("CUDA (emulator)", ed);
-    ok &= run_prefill<k::Format::f32, ce::Kernel, k::kWebGpuPrefill>("CUDA (emulator)", ed);
-    ok &= run_prefill<k::Format::q4, ce::Kernel, k::kWebGpuPrefill>("CUDA (emulator)", ed);
-#endif
+    const bool ok = plgpu_test::on_every_backend([]<template <auto> class KernelT>(const char* name, const auto& dev) {
+        using Device = std::remove_cvref_t<decltype(dev)>;
+        bool ok = run<KernelT>(name, dev);
+        if constexpr (!plgpu_test::kIsWebGpu<Device>) ok &= run<KernelT, k::Precision::f16>(name, dev);
+        auto prefill = [&]<k::PrefillConfig C> {
+            ok &= run_prefill<k::Format::f32, KernelT, C>(name, dev);
+            ok &= run_prefill<k::Format::q4, KernelT, C>(name, dev);
+        };
+        if constexpr (plgpu_test::kIsMetal<Device>) {
+            prefill.template operator()<kMetalF32>();
+            prefill.template operator()<k::kMetalPrefill>();
+        } else {
+            prefill.template operator()<k::kWebGpuPrefill>();
+            if constexpr (!plgpu_test::kIsWebGpu<Device>) prefill.template operator()<kPortableHalf>();
+            if constexpr (!plgpu_test::kIsWebGpu<Device> && !plgpu_test::kIsOpenCl<Device>) {
+                prefill.template operator()<k::kCudaPrefill>();
+            }
+        }
+        return ok;
+    });
     return plgpu_test::finish(ok);
 }

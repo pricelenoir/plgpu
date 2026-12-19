@@ -16,8 +16,8 @@ fn gemm_wt_64_64_16_256_f32(@builtin(workgroup_id) plgpu_wg: vec3<u32>, @builtin
                             @builtin(local_invocation_index) plgpu_lid: u32) {
   let program = plgpu_wg;
   let tid = plgpu_lid;
-  let v0: u32 = program.y * u32(64);
-  let v1: u32 = program.x * u32(64);
+  let v0: u32 = program.x * u32(64);
+  let v1: u32 = program.y * u32(64);
   var v2: array<f32, 16>;
   v2[0] = 0.0f; v2[1] = 0.0f; v2[2] = 0.0f; v2[3] = 0.0f; v2[4] = 0.0f; v2[5] = 0.0f; v2[6] = 0.0f; v2[7] = 0.0f; v2[8] = 0.0f; v2[9] = 0.0f; v2[10] = 0.0f; v2[11] = 0.0f; v2[12] = 0.0f; v2[13] = 0.0f; v2[14] = 0.0f; v2[15] = 0.0f;
   var v3: array<f32, 16>;

@@ -114,7 +114,7 @@ int main() {
                     const mr::TypedBuffer<float>* pbt = &bt;
                     add(plgpu::kernel_name<kTrans>(), [=](mr::Device::Batch& b2) {
                         return b2.dispatch(*tk, {.c = *pc, .a = *pa, .w = *pbt, .m = m, .n = n, .k = kk},
-                                           mr::Device::Groups{gx, gy, 1});
+                                           mr::Device::Groups{gy, gx, 1});
                     });
                 }
                 for (int parts : {2, 4}) {
