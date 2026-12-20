@@ -3,13 +3,15 @@
 // Shapes: 64x160x96 with 32x32x32 blocks (n*k = 15360 isn't a multiple of dequant_q4's 2048: a masked tail), and
 // 128x512x256 with 64x64x16 blocks.
 // The fused gemm_q4_bias_silu against the same reference; with half activations (both dot operands half), against a
-// reference from the same half-rounded values. On every runtime the program links.
+// reference from the same half-rounded values. gemm_stored (W in q4, q8 or bf16, dequantized while staged) against a
+// reference from half-rounded values. On every runtime the program links.
 #include "backends.hpp"
 #include "gemv_harness.hpp"
 #include "gpu_test.hpp"
 #include "row_kernels_harness.hpp"
 
 #include "../kernels/gemm.hpp"
+#include "../kernels/prefill_block.hpp"
 #include "../kernels/q4_gemm.hpp"
 
 #include <cmath>
@@ -123,6 +125,43 @@ bool check_fused(const Device& dev, const char* backend, int m, int kk, int n) {
     return pass;
 }
 
+// gemm_stored, which dequantizes W in format F while staging it, against x · wᵀ in double from the same half-rounded
+// values.
+template <k::Format F, int BM, int BN, int BK, int T, class Device>
+bool check_stored(const Device& dev, const char* backend, int m, int kk, int n) {
+    auto gemm = dev.template load<k::gemm_stored<F, BM, BN, BK, T, k::Precision::f16>>();
+    if (!gemm) {
+        std::println("FAIL {} load: {}", backend, gemm.error());
+        return false;
+    }
+    const auto h = quantize<F>(n, kk, unsigned(m + n + kk));
+    const auto wv = rounded_to_half(dequantize(h, std::size_t(n) * kk));
+    const auto xv = rounded_to_half(random_floats(std::size_t(m) * kk, -1.0f, 1.0f, 7));
+    std::vector<plgpu::half> xh(xv.size());
+    for (std::size_t i = 0; i < xv.size(); ++i) xh[i] = plgpu::half::from_float(xv[i]);
+    std::vector<double> ref(std::size_t(m) * n);
+    for (int r = 0; r < m; ++r) {
+        for (int c = 0; c < n; ++c) {
+            for (int q = 0; q < kk; ++q)
+                ref[std::size_t(r) * n + c] += double(xv[std::size_t(r) * kk + q]) * wv[std::size_t(c) * kk + q];
+        }
+    }
+    auto x = uploaded(dev, xh), w = uploaded(dev, h.w), y = dev.template buffer<float>(std::size_t(m) * n);
+    k::GemmStoredArgs<F, k::Precision::f16> args{.c = y, .a = x, .w = w, .scales = {}, .m = m, .n = n, .k = kk};
+    auto scales = uploaded(dev, h.scales.empty() ? std::vector<float>{0.0f} : h.scales);
+    k::bind_scales<F>(args, scales);
+    const auto r = dev.dispatch(*gemm, args, typename Device::Groups{std::size_t(m / BM), std::size_t(n / BN), 1});
+    if (!r) {
+        std::println("FAIL {} dispatch: {}", backend, r.error());
+        return false;
+    }
+    const double err = max_scaled_error(dev.download(y), ref);
+    const bool pass = err <= 1e-5;
+    std::println("{} {} gemm_stored {} {}x{}x{} ({}x{}x{}x{}): scaled err {:.2e}", pass ? "ok  " : "FAIL", backend,
+                 plgpu::kernel_name<k::gemv_decode<F>>() + 12, m, kk, n, BM, BN, BK, T, err);
+    return pass;
+}
+
 }  // namespace
 
 int main() {
@@ -134,6 +173,10 @@ int main() {
         if constexpr (!kIsWebGpu<std::remove_cvref_t<decltype(dev)>>) {  // WGSL has no half
             ok &= check_fused<32, 32, 32, 128, k::Precision::f16>(dev, name, 64, 160, 96);
             ok &= check_fused<64, 64, 32, 256, k::Precision::f16>(dev, name, 128, 512, 256);
+            // the CUDA prefill's shape: tensor cores, each step's weights as one wide load
+            ok &= check_stored<k::Format::q4, 64, 128, 32, 256>(dev, name, 128, 96, 256);
+            ok &= check_stored<k::Format::q8, 64, 128, 32, 256>(dev, name, 128, 96, 256);
+            ok &= check_stored<k::Format::bf16, 64, 128, 32, 256>(dev, name, 128, 96, 256);
         }
         return ok;
     }));

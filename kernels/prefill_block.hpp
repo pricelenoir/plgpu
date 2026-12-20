@@ -2,8 +2,8 @@
 // the decode path's KV caches and token buffer so generation continues with encode_token.
 //
 // A prompt of P tokens runs as T = round_up(P, 64) rows; rows P..T-1 repeat the last token. Per layer:
-//   dequant_weights x4: the layer's quantized matrices into f32 or half scratch (half except on WebGPU;
-//                      dequantizing while a GEMM stages its blocks is slower)
+//   dequant_weights x4: the layer's quantized matrices into f32 or half scratch (half except on WebGPU). Not on CUDA,
+//                      whose GEMMs dequantize while they stage W
 //   xn = rms_norm(x)                       (weight of ones: the norm weight is folded into Wqkv)
 //   qkv = xn · Wqkvᵀ                       qkv_normed = qk_norm(qkv)  (shapes with kQkNorm only)
 //   q = rope(q); k = rope(k), row-major and into the transposed K cache; v into the transposed V cache
@@ -34,8 +34,9 @@ inline constexpr int kPrefillRows = 64;  // the prompt is padded to whole GEMM r
 constexpr int prefill_rows(int tokens) { return (tokens + kPrefillRows - 1) / kPrefillRows * kPrefillRows; }
 inline constexpr int kDequantWeightsBlock = 2048;  // weights per program: one chunk of 8 per thread
 
-// How the dequantized weight scratch is stored: as the source, [n, k], or as gemm_panels' panels.
-enum class WeightLayout { rows, panels };
+// What the GEMMs read W from: dequantized scratch, laid out as the source, [n, k], or as gemm_panels' panels; or the
+// stored weights themselves.
+enum class WeightLayout { rows, panels, stored };
 
 // W in format F -> precision P (q4_gemm.hpp's dequant_q4, for every format).
 template <Format F, Precision P>
@@ -136,8 +137,35 @@ constexpr void copy_row(plgpu::ctx& t, const CopyRowArgs& p) {
     t.store(p.y, i, t.load(p.x, p.offset + i));
 }
 
-// C = A · Wᵀ for the four projections (W is [out, in], as the decode GEMVs store it), in 64xBN blocks. The parameters
-// come from PrefillConfig.
+template <Format F, Precision P>
+struct GemmStoredArgs {
+    plgpu::out<float> c;          // [m, n]
+    plgpu::in<precision_t<P>> a;  // [m, k]
+    plgpu::in<storage_t<F>> w;    // W [n, k] in format F
+    plgpu::in<float> scales;      // q8/q4 only
+    plgpu::uniform<int> m, n, k;
+};
+
+// gemm_wt (gemm.hpp) with W in format F, dequantized as its blocks are staged. Same grid.
+template <Format F, int BM, int BN, int BK, int T, Precision P>
+constexpr void gemm_stored(plgpu::program<T>& t, const GemmStoredArgs<F, P>& p) {
+    require_whole_blocks<BM, BN, BK>(t, p);
+    auto row0 = t.program_id(0) * BM;
+    auto col0 = t.program_id(1) * BN;
+    auto acc = t.for_range(0, p.k, BK, t.template zeros<float, BM, BN>(), [&](auto k0, auto acc) {
+        auto a = t.template load_block<BM, BK>(p.a, row0, k0, p.k);
+        auto w = t.template stage_transposed<BK, BN, 8>([&](auto j, auto kk) {
+            auto v = dequant8<F>(t, p, (col0 + j) * p.k + k0 + kk);
+            for (auto& x : v) x = to_precision<P>(x);
+            return v;
+        });
+        return plgpu::dot(a, w, acc);
+    });
+    t.store_block(p.c, row0, col0, p.n, acc);
+}
+
+// C = A · Wᵀ for the four projections (W is [out, in], as the decode GEMVs store it), in 64xBN blocks, from
+// dequantized W. The parameters come from PrefillConfig.
 template <int BN, int BK, int T, Precision P, WeightLayout L>
 constexpr void prefill_gemm(plgpu::program<T>& t, const GemmWtArgs<P>& p) {
     if constexpr (L == WeightLayout::panels) {
@@ -154,7 +182,8 @@ constexpr void prefill_gemm(plgpu::program<T>& t, const GemmWtArgs<P>& p) {
 //   simdgroups). WebGPU's 16x16x256 gives each thread 8 of a row's 128 output columns instead of 32.
 // - the GEMMs' columns per block, k step, threads and weight layout (64 rows per block always). Metal: 32 / 32 / 64,
 //   panels: two simdgroups share each W block, and the dequantize pass, which writes W anyway, lays it out so that the
-//   block is contiguous. WebGPU: 64 / 32 / 128, a 4x8 register tile per thread.
+//   block is contiguous. WebGPU: 64 / 32 / 128, a 4x8 register tile per thread. CUDA: the stored weights, which moves
+//   the fewest bytes.
 // - kv_cache: the KV caches' precision, for the decode step too.
 // - flash_probabilities: half lets CUDA's tensor cores multiply them by V.
 struct PrefillConfig {
@@ -176,7 +205,7 @@ inline constexpr PrefillConfig kOpenClPrefill{Precision::f16, 16, 16, 256, 64, 3
 // CUDA: half like OpenCL, so that both the GEMMs and flash attention run on the tensor cores. Large GEMM blocks: fewer
 // loads and barriers per multiply.
 inline constexpr PrefillConfig kCudaPrefill{
-    Precision::f16, 16, 32, 256, 128, 32, 256, WeightLayout::rows, Precision::f16, Precision::f16};
+    Precision::f16, 16, 32, 256, 128, 32, 256, WeightLayout::stored, Precision::f16, Precision::f16};
 
 // The prefill's RMSNorm writes the GEMMs' inputs, in precision P.
 template <Precision P>
@@ -207,8 +236,16 @@ consteval auto prefill_dequant() {
 }
 
 template <PrefillConfig C>
-inline constexpr auto kPrefillGemm =
-    prefill_gemm<C.gemm_columns, C.gemm_k_step, C.gemm_threads, C.precision, C.gemm_weights>;
+inline constexpr bool kStoredWeights = C.gemm_weights == WeightLayout::stored;
+
+template <Format F, PrefillConfig C>
+consteval auto prefill_gemm_kernel() {
+    if constexpr (kStoredWeights<C>) {
+        return gemm_stored<F, 64, C.gemm_columns, C.gemm_k_step, C.gemm_threads, C.precision>;
+    } else {
+        return prefill_gemm<C.gemm_columns, C.gemm_k_step, C.gemm_threads, C.precision, C.gemm_weights>;
+    }
+}
 
 template <class S, PrefillConfig C>
 inline constexpr auto kPrefillFlash = flash_attention_block<C.flash_queries, C.flash_keys, S::kHeadDim, C.flash_threads,
@@ -219,10 +256,10 @@ struct PrefillKernels {
     static constexpr Precision P = C.precision;
     using shape = S;
     static constexpr PrefillConfig config = C;
-    KernelT<prefill_dequant<F, C>()> dequant;
+    [[no_unique_address]] std::conditional_t<kStoredWeights<C>, NoKernel, KernelT<prefill_dequant<F, C>()>> dequant;
     KernelT<embed_rows<F>> embed;
     KernelT<prefill_norm<P>()> norm;
-    KernelT<kPrefillGemm<C>> gemm;
+    KernelT<prefill_gemm_kernel<F, C>()> gemm;
     [[no_unique_address]] std::conditional_t<S::kQkNorm, KernelT<qk_norm<S::kHeadDim>>, NoKernel> qk;
     KernelT<attention_rope<C.kv_cache>()> rotary;  // into the K cache, precision C.kv_cache
     KernelT<attention_rope<P>()> rotary_attn;      // q and k for flash attention, in precision P
@@ -239,8 +276,8 @@ template <template <auto> class KernelT, Format F, class S, PrefillConfig C, cla
 std::expected<PrefillKernels<KernelT, F, S, C>, std::string> load_prefill_kernels(const Device& dev) {
     constexpr Precision P = C.precision;
     return gather<PrefillKernels<KernelT, F, S, C>>(
-        dev.template load<prefill_dequant<F, C>()>(), dev.template load<embed_rows<F>>(),
-        dev.template load<prefill_norm<P>()>(), dev.template load<kPrefillGemm<C>>(),
+        load_if<!kStoredWeights<C>, prefill_dequant<F, C>()>(dev), dev.template load<embed_rows<F>>(),
+        dev.template load<prefill_norm<P>()>(), dev.template load<prefill_gemm_kernel<F, C>()>(),
         load_if<S::kQkNorm, qk_norm<S::kHeadDim>>(dev), dev.template load<attention_rope<C.kv_cache>()>(),
         dev.template load<attention_rope<P>()>(), dev.template load<cache_store<C.kv_cache>>(),
         load_if<P == Precision::f16, half_columns>(dev), dev.template load<kPrefillFlash<S, C>>(),
@@ -248,8 +285,8 @@ std::expected<PrefillKernels<KernelT, F, S, C>, std::string> load_prefill_kernel
 }
 
 // Activations for up to `rows` padded rows and a vector of ones (f32); flash attention's q, k, v and the weight
-// scratch (one layer's four matrices) in precision P. v is used only when P is half (f32 reads it in place), qkv_normed
-// only with QK-norm.
+// scratch (one layer's four matrices; unused with stored weights) in precision P. v is used only when P is half (f32
+// reads it in place), qkv_normed only with QK-norm.
 template <class FBuffer, class PBuffer>
 struct PrefillBuffers {
     FBuffer x, y, qkv, qkv_normed, o, h, gu, mlp, ones;
@@ -265,6 +302,7 @@ auto make_prefill_buffers(const Device& dev, int max_prompt) {
     const std::size_t r = std::size_t(rows), d = S::kModel, q = S::kHeads * S::kHeadDim, kv = S::kKvHeads * S::kHeadDim;
     auto f = [&](std::size_t n) { return dev.template buffer<float>(n); };
     auto w = [&](std::size_t n) { return dev.template buffer<precision_t<P>>(n); };
+    auto scratch = [&](std::size_t n) { return w(kStoredWeights<C> ? 1 : n); };
     PrefillBuffers<decltype(f(1)), decltype(w(1))> b{.x = f(r * d),
                                                      .y = f(r * d),
                                                      .qkv = f(r * S::kQkv),
@@ -281,10 +319,10 @@ auto make_prefill_buffers(const Device& dev, int max_prompt) {
                                                      .q = w(r * q),
                                                      .k = w(r * kv),
                                                      .v = w(P == Precision::f16 ? r * kv : 1),
-                                                     .w_qkv = w(S::kQkv * d),
-                                                     .w_o = w(d * q),
-                                                     .w_gu = w(2 * S::kInter * d),
-                                                     .w_down = w(d * S::kInter),
+                                                     .w_qkv = scratch(S::kQkv * d),
+                                                     .w_o = scratch(d * q),
+                                                     .w_gu = scratch(2 * S::kInter * d),
+                                                     .w_down = scratch(d * S::kInter),
                                                      .rows = rows};
     dev.upload(b.ones, std::vector<float>(d, 1.0f));
     return b;
@@ -306,19 +344,18 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
     };
     constexpr Precision P = Kernels::config.precision;
     constexpr bool kPanels = Kernels::config.gemm_weights == WeightLayout::panels;
+    constexpr bool kStored = kStoredWeights<Kernels::config>;
     constexpr int kColumns = Kernels::config.gemm_columns;  // (GCC 16 crashes on config.member inside these lambdas)
-    auto dequant = [&](const auto& src, const auto& dst, std::size_t n_out, std::size_t k_in) {
-        const std::size_t count = n_out * k_in;
-        std::conditional_t<kPanels, DequantPanelsArgs<F, P>, DequantArgs<F, P>> a{
-            .wf = dst, .w = src.w, .scales = {}, .count = int(count)};
-        if constexpr (kPanels) a.k = int(k_in);
-        bind_scales<F>(a, src.scales);
-        step(batch.dispatch(k.dequant, a, count / kDequantWeightsBlock));
-    };
-    // C[rows, n_out] = A[rows, k_in] · W[n_out, k_in]ᵀ
-    auto gemm = [&](const FBuffer& c, const auto& a, const auto& w, int n_out, int k_in) {
-        step(batch.dispatch(k.gemm, {.c = c, .a = a, .w = w, .m = rows, .n = n_out, .k = k_in},
-                            Groups{n / 64, std::size_t(n_out / kColumns), 1}));
+    // C[rows, n_out] = A[rows, k_in] · W[n_out, k_in]ᵀ, W dequantized into `scratch` first unless the GEMM does it.
+    auto gemm = [&](const FBuffer& c, const auto& a, const auto& w, const auto& scratch, int n_out, int k_in) {
+        const Groups grid{n / 64, std::size_t(n_out / kColumns), 1};
+        if constexpr (kStored) {
+            GemmStoredArgs<F, P> args{.c = c, .a = a, .w = w.w, .scales = {}, .m = rows, .n = n_out, .k = k_in};
+            bind_scales<F>(args, w.scales);
+            step(batch.dispatch(k.gemm, args, grid));
+        } else {
+            step(batch.dispatch(k.gemm, {.c = c, .a = a, .w = scratch, .m = rows, .n = n_out, .k = k_in}, grid));
+        }
     };
     const auto& qkv = S::kQkNorm ? b.qkv_normed : b.qkv;  // what attention reads
     auto rotary = [&](const auto& kernel, const auto& y, int heads, int col0, int ld_row, int ld_col) {
@@ -338,13 +375,23 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
                             n * heads * kHd / 2));
     };
 
-    dequant(L.w_qkv, b.w_qkv, S::kQkv, kD);
-    dequant(L.w_o, b.w_o, kD, kQ);
-    dequant(L.w_gu, b.w_gu, 2 * S::kInter, kD);
-    dequant(L.w_down, b.w_down, kD, S::kInter);
+    if constexpr (!kStored) {
+        auto dequant = [&](const auto& src, const auto& dst, std::size_t n_out, std::size_t k_in) {
+            const std::size_t count = n_out * k_in;
+            std::conditional_t<kPanels, DequantPanelsArgs<F, P>, DequantArgs<F, P>> a{
+                .wf = dst, .w = src.w, .scales = {}, .count = int(count)};
+            if constexpr (kPanels) a.k = int(k_in);
+            bind_scales<F>(a, src.scales);
+            step(batch.dispatch(k.dequant, a, count / kDequantWeightsBlock));
+        };
+        dequant(L.w_qkv, b.w_qkv, S::kQkv, kD);
+        dequant(L.w_o, b.w_o, kD, kQ);
+        dequant(L.w_gu, b.w_gu, 2 * S::kInter, kD);
+        dequant(L.w_down, b.w_down, kD, S::kInter);
+    }
 
     step(batch.dispatch(k.norm, {.y = b.xn, .x = in, .weight = b.ones, .n = kD, .eps = S::kEps}, n));
-    gemm(b.qkv, b.xn, b.w_qkv, S::kQkv, kD);
+    gemm(b.qkv, b.xn, L.w_qkv, b.w_qkv, S::kQkv, kD);
     if constexpr (S::kQkNorm) {
         step(batch.dispatch(k.qk,
                             {.y = b.qkv_normed,
@@ -371,12 +418,12 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
         fa = flash_args<P>({int(n), kH, kKv, kHd, S::kQkv, kQ + kK}, b.attn, b.q, b.k, qkv);
     }
     step(batch.dispatch(k.flash, fa, Groups{n / Kernels::config.flash_queries, std::size_t(kH), 1}));
-    gemm(b.o, b.attn, b.w_o, kD, kQ);
+    gemm(b.o, b.attn, L.w_o, b.w_o, kD, kQ);
     step(batch.dispatch(k.residual, {.y = b.h, .a = in, .b = b.o}, n * kD));
     step(batch.dispatch(k.norm, {.y = b.hn, .x = b.h, .weight = b.ones, .n = kD, .eps = S::kEps}, n));
-    gemm(b.gu, b.hn, b.w_gu, 2 * S::kInter, kD);
+    gemm(b.gu, b.hn, L.w_gu, b.w_gu, 2 * S::kInter, kD);
     step(batch.dispatch(k.swiglu, {.act = b.act, .gu = b.gu}, n * S::kInter));
-    gemm(b.mlp, b.act, b.w_down, kD, S::kInter);
+    gemm(b.mlp, b.act, L.w_down, b.w_down, kD, S::kInter);
     step(batch.dispatch(k.residual, {.y = out, .a = b.h, .b = b.mlp}, n * kD));
     return r;
 }

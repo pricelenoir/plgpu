@@ -539,6 +539,7 @@ constexpr std::vector<long long> analyze_divisors(const Graph& g, bool aligned) 
         while (v % (f * 2) == 0 && f < kDivCap) f *= 2;
         return f;
     };
+    const StageInfo stages = scan_stages(g);
     for (const Node& r : g.nodes) {
         if (r.op != Op::require || g.nodes[r.a].op != Op::eq) continue;
         const Node &mod = g.nodes[g.nodes[r.a].a], &zero = g.nodes[g.nodes[r.a].b];
@@ -566,6 +567,15 @@ constexpr std::vector<long long> analyze_divisors(const Graph& g, bool aligned) 
                 break;
             case Op::mul:
                 divisor[i] = std::min(kDivCap, divisor[n.a] * divisor[n.b]);
+                break;
+            case Op::div:
+                if (g.nodes[n.b].op == Op::constant && n.type != Type::f32 && g.nodes[n.b].imm_i > 0 &&
+                    divisor[n.a] % g.nodes[n.b].imm_i == 0) {
+                    divisor[i] = divisor[n.a] / g.nodes[n.b].imm_i;
+                }
+                break;
+            case Op::stage_index:  // steps run along the second coordinate
+                if (n.imm_i == 1) divisor[i] = stages.step[n.a];
                 break;
             default:
                 break;

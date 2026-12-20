@@ -14,6 +14,7 @@
 
 #include <plgpu/plgpu.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <tuple>
@@ -102,6 +103,26 @@ constexpr plgpu::value dequant(Program& t, const Args& p, const plgpu::value& i,
         auto nibble = (byte >> ((i & 1) * 4)) & 15;
         return (plgpu::cast<float>(nibble) - 8.0f) * load_where(t, p.scales, i / kQuantBlock, ok, 0.0f);
     }
+}
+
+// Weights i .. i + 7 as floats, for a scalar i that is a multiple of 8: one scale, and 4 (q4) or 8 (q8) bytes. For the
+// staging steps of t.stage<R, C, 8>().
+template <Format F, class Program, class Args>
+constexpr std::array<plgpu::value, 8> dequant8(Program& t, const Args& p, const plgpu::value& i) {
+    return [&]<std::size_t... E>(std::index_sequence<E...>) {
+        if constexpr (F == Format::f32 || F == Format::bf16) {
+            return std::array<plgpu::value, 8>{plgpu::cast<float>(t.load(p.w, i + int(E)))...};
+        } else if constexpr (F == Format::q8) {
+            auto scale = t.load(p.scales, i / kQuantBlock);
+            return std::array<plgpu::value, 8>{plgpu::cast<float>(t.load(p.w, i + int(E))) * scale...};
+        } else {
+            auto scale = t.load(p.scales, i / kQuantBlock), at = i / 2;
+            const plgpu::value bytes[4] = {t.load(p.w, at), t.load(p.w, at + 1), t.load(p.w, at + 2),
+                                           t.load(p.w, at + 3)};
+            auto nibble = [&](int e) { return e % 2 == 0 ? bytes[e / 2] & 15 : bytes[e / 2] >> 4; };  // low one first
+            return std::array<plgpu::value, 8>{(plgpu::cast<float>(nibble(int(E))) - 8.0f) * scale...};
+        }
+    }(std::make_index_sequence<8>{});
 }
 
 inline constexpr int kGemvBlock = 2048;  // gemv: one chunk of 8 contiguous weights per thread per step (256 threads)

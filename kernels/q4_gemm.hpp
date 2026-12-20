@@ -72,15 +72,11 @@ constexpr void gemm_q4_bias_silu(plgpu::program<Threads>& t, const GemmQ4ArgsT<P
     auto m0 = t.program_id(1) * BM, n0 = t.program_id(0) * BN;
     auto acc = t.for_range(0, p.k, BK, t.template zeros<float, BM, BN>(), [&](auto k0, auto acc) {
         auto a = t.template load_block<BM, BK>(p.x, m0, k0, p.k);
-        // 8 weights per staging step (j = 0, 8, ...): one scale and four bytes, low nibble first
+        // 8 weights per staging step: j = 0, 8, ...
         auto b = t.template stage_transposed<BK, BN, 8>([&](auto i, auto j) {
-            auto idx = (n0 + i) * p.k + k0 + j;
-            auto scale = t.load(p.scales, idx / kQuantBlock);
-            auto at = idx / 2;
-            auto lo = [&](auto byte) { return to_precision<P>((plgpu::cast<float>(byte & 15) - 8.0f) * scale); };
-            auto hi = [&](auto byte) { return to_precision<P>((plgpu::cast<float>(byte >> 4) - 8.0f) * scale); };
-            auto b0 = t.load(p.w, at), b1 = t.load(p.w, at + 1), b2 = t.load(p.w, at + 2), b3 = t.load(p.w, at + 3);
-            return std::array{lo(b0), hi(b0), lo(b1), hi(b1), lo(b2), hi(b2), lo(b3), hi(b3)};
+            auto w = dequant8<Format::q4>(t, p, (n0 + i) * p.k + k0 + j);
+            for (auto& v : w) v = to_precision<P>(v);
+            return w;
         });
         return plgpu::dot(a, b, acc);
     });

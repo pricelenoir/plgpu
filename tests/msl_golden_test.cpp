@@ -12,6 +12,7 @@
 #include "../kernels/flash_attention.hpp"
 #include "../kernels/gemm.hpp"
 #include "../kernels/gemv.hpp"
+#include "../kernels/prefill_block.hpp"
 #include "../kernels/rms_norm.hpp"
 #include "../kernels/rope.hpp"
 #include "../kernels/scale_by.hpp"
@@ -108,6 +109,10 @@ int main() {
                 plgpu::compile<plgpu::cuda,
                                plgpu_kernels::flash_attention_block<16, 32, 128, 256, plgpu_kernels::Precision::f16,
                                                                     plgpu_kernels::Precision::f16>>(),
+                ".cu");
+    ok &= check("gemm_stored_q4_64_128_32_256_f16",  // tensor cores with a computed block
+                plgpu::compile<plgpu::cuda, plgpu_kernels::gemm_stored<plgpu_kernels::Format::q4, 64, 128, 32, 256,
+                                                                       plgpu_kernels::Precision::f16>>(),
                 ".cu");
     return ok ? 0 : 1;
 }

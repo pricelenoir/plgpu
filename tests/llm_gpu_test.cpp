@@ -324,7 +324,10 @@ bool run_model(const char* name, const Device& dev) {
         prefill.template operator()<k::kWebGpuPrefill>();
         if constexpr (!plgpu_test::kIsWebGpu<Device>) prefill.template operator()<kPortableHalf>();
         if constexpr (!plgpu_test::kIsWebGpu<Device> && !plgpu_test::kIsOpenCl<Device>) {
+            // Its GEMMs read the stored weights, each format in its own way.
             prefill.template operator()<k::kCudaPrefill>();
+            ok &= run_prefill<S, k::Format::q8, KernelT, k::kCudaPrefill>(name, dev);
+            ok &= run_prefill<S, k::Format::bf16, KernelT, k::kCudaPrefill>(name, dev);
         }
     }
     return ok;

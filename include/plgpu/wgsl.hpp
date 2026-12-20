@@ -661,7 +661,7 @@ struct Layout {
     }
 };
 
-constexpr Layout plan_layout(const Graph& g, Dialect dialect) {
+constexpr Layout plan_layout(const Graph& g, Dialect dialect, const detail::StageInfo& stages) {
     const bool cl = dialect != Dialect::wgsl;  // a C-family spelling, which can stage half blocks as vec4s too
     const int threads = g.threads;
     Layout l{.threads = threads};
@@ -700,16 +700,16 @@ constexpr Layout plan_layout(const Graph& g, Dialect dialect) {
     };
     // Tensor cores: a warp multiplies a 16x8 by an 8x8 block of halves in one instruction (PTX ISA, "mma.sync"),
     // several times the FP32 units' rate. Both operands are read along k, so A must be a plain block and B a transposed
-    // one, whole buffers of halves. All or nothing per kernel, as the tiles then have the instruction's register
-    // layout.
+    // one, whole buffers of halves; B may also be computed, 8 halves along k per step. All or nothing per kernel, as
+    // the tiles then have the instruction's register layout.
     if (dialect == Dialect::cuda && !l.rows_mode && l.uses_staging && threads % 32 == 0) {
         auto fits = [&](const Node& n) {
-            if (n.op == Op::stage_end) return false;
+            if (n.op == Op::stage_end) return n.imm_i != 0 && n.type == Type::f16 && stages.step[n.b] == 8;
             if (n.op == Op::load_block) return half_block(n);
             if (n.op == Op::dot) {
                 const Node &a = g.nodes[n.a], &b = g.nodes[n.b];
-                if (a.op != Op::load_block || b.op != Op::load_block || a.imm_i != 0 || b.imm_i == 0 ||
-                    a.cols % 8 != 0) {
+                if (a.op != Op::load_block || (b.op != Op::load_block && b.op != Op::stage_end) || a.imm_i != 0 ||
+                    b.imm_i == 0 || a.cols % 8 != 0) {
                     return false;
                 }
             }
@@ -761,6 +761,7 @@ constexpr Layout plan_layout(const Graph& g, Dialect dialect) {
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         if (g.nodes[i].op == Op::load_block && l.vec_staging) l.staged[i] = Staged::vec_rows;
         if (g.nodes[i].op == Op::load_block && (l.tensor || l.tensor_rows)) l.staged[i] = Staged::tensor;
+        if (g.nodes[i].op == Op::stage_end && l.tensor) l.staged[i] = Staged::tensor;
     }
     // Rows mode: per block, when every reader is a dot that can use it. q . kᵀ (B in memory order, A row-major) becomes
     // dot(a4, b4) along k; p . v (B row-major, 4k columns per thread) loads B's columns as vec4s.
@@ -812,7 +813,8 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     const bool cu = dialect == Dialect::cuda;
     check_supported(g, dialect);
     const int threads = g.threads;
-    const Layout plan = plan_layout(g, dialect);
+    const detail::StageInfo stages = detail::scan_stages(g);
+    const Layout plan = plan_layout(g, dialect, stages);
     const bool rows_mode = plan.rows_mode, vec_staging = plan.vec_staging, uses_staging = plan.uses_staging;
     const int rows_g = plan.rows_g;
     const std::vector<Staged>& staged = plan.staged;
@@ -843,10 +845,10 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     bool staged_written = false, staged_read = false;
     // Shared arrays: a barrier between atomic adds and reads, in either order.
     bool shared_added = false, shared_loaded = false;
-    const detail::StageInfo stages = detail::scan_stages(g);
 
     bool uses_scratch = false;     // rows-mode row reductions combine through plgpu_scratch
     bool uses_pair = false;        // CUDA: two halves packed into a word
+    int stage_values[8] = {};      // CUDA: the values of the open stage()'s step
     bool uses_round_half = false;  // a cast to half: OpenCL C needs the plgpu_round_half helper
     bool uses_row_sum = false, uses_row_max = false;
     auto indent = [&] { body.append_spaces(static_cast<std::size_t>(2 * depth)); };
@@ -1209,10 +1211,71 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         body += p.type == Type::f16 ? ");" : ";";
     };
 
+    // CUDA: what each scalar is known to be a multiple of. It decides whether a block's copies are 16-byte aligned (its
+    // column and its row stride are multiples of 8) and whether narrow loads fall in one word (put_load).
+    const std::vector<long long> divisors = cu ? detail::analyze_divisors(g, aligned) : std::vector<long long>();
+    // CUDA: a narrow scalar load at x + c, x a multiple of a word's elements, reads word c / per_word past x's word:
+    // spelled as that word and a constant shift, the compiler can load the word once for all of its elements.
+    struct NarrowAt {
+        int base = -1, c = 0, per_word = 0;
+    };
+    auto narrow_at = [&](const Node& n) {
+        const int per_word = n.type == Type::u8 || n.type == Type::i8 ? 4 : n.type == Type::bf16 ? 2 : 0;
+        if (!cu || n.op != Op::load || n.size != 0 || per_word == 0) return NarrowAt{};
+        const Node& at = g.nodes[n.a];
+        const bool offset = at.op == Op::add && g.nodes[at.b].op == Op::constant && g.nodes[at.b].imm_i >= 0;
+        const int base = offset ? at.a : n.a;
+        if (divisors[base] % per_word != 0) return NarrowAt{};
+        return NarrowAt{base, offset ? static_cast<int>(g.nodes[at.b].imm_i) : 0, per_word};
+    };
+    // ...and unmasked ones in one stage() step from 2 or 4k consecutive words at one base read them together, as a
+    // uint2 or uint4s: one 8- or 16-byte load instead of several 4-byte ones. word_group[i]: the group's first load, or
+    // -1.
+    std::vector<int> word_group(g.nodes.size(), -1), group_words(g.nodes.size(), 0);
+    for (std::size_t s = 0; cu && s < g.nodes.size(); ++s) {
+        if (g.nodes[s].op != Op::stage_begin) continue;
+        const std::size_t end = static_cast<std::size_t>(stages.end[s]);
+        for (std::size_t i = s + 1; i < end; ++i) {
+            const NarrowAt at = narrow_at(g.nodes[i]);
+            if (at.base < 0 || g.nodes[i].b >= 0 || word_group[i] >= 0) continue;
+            auto same = [&](std::size_t j) {
+                return narrow_at(g.nodes[j]).base == at.base && g.nodes[j].param == g.nodes[i].param &&
+                       g.nodes[j].b < 0;
+            };
+            int words = 0;
+            for (std::size_t j = i; j < end; ++j) {
+                if (same(j)) words = std::max(words, narrow_at(g.nodes[j]).c / at.per_word + 1);
+            }
+            const int width = words == 2 ? 2 : 4;
+            if ((words != 2 && words % 4 != 0) || divisors[at.base] % (at.per_word * width) != 0) continue;
+            for (std::size_t j = i; j < end; ++j) {
+                if (same(j)) word_group[j] = static_cast<int>(i), group_words[j] = words;
+            }
+        }
+    }
     // The element at index `idx` of a storage buffer, as its WGSL value type (narrow types are unpacked).
     auto put_load = [&](const Node& n, bool tile) {
         const std::string_view buf = g.params[n.param].name;
         auto idx = [&] { put_as(n.a, "u32", tile); };
+        if (const NarrowAt at = narrow_at(n); at.base >= 0) {
+            const int q = at.c / at.per_word, e = at.c % at.per_word;
+            body += n.type == Type::u8 ? "i32((" : n.type == Type::i8 ? "(as_int(" : "as_float((";
+            if (const int first = word_group[static_cast<std::size_t>(&n - g.nodes.data())]; first >= 0) {
+                add("plgpu_w", first, "_", q / 4, ".",
+                    std::string_view("xyzw").substr(static_cast<std::size_t>(q % 4), 1));
+            } else {
+                add(buf, "[");
+                put_as(at.base, "u32", false);
+                add(" / ", at.per_word, "u + ", q, "u]");
+            }
+            // i8, bf16: the element at the top of the word; then i8's sign extension, bf16's low half cleared
+            add(n.type == Type::u8 ? " >> " : " << ",
+                n.type == Type::u8 ? e * 8 : (at.per_word - 1 - e) * (32 / at.per_word),
+                n.type == Type::u8   ? "u) & 0xffu)"
+                : n.type == Type::i8 ? "u) >> 24u)"
+                                     : "u) & 0xffff0000u)");
+            return;
+        }
         switch (n.type) {
             case Type::u8:
                 body += "i32((";
@@ -1581,10 +1644,6 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         body += ");\n";
     };
 
-    // CUDA: whether every 8 halves of a staged block are known to be 16-byte aligned: its column and its row stride are
-    // multiples of 8.
-    const std::vector<long long> divisors =
-        plan.tensor || plan.tensor_rows ? detail::analyze_divisors(g, aligned) : std::vector<long long>();
     auto whole = [&](const Node& n) { return divisors[n.b] % 8 == 0 && divisors[n.c] % 8 == 0; };
     std::vector<std::size_t> pending_staging;
     auto flush_staging = [&] {
@@ -1873,6 +1932,18 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                     break;
                 }
                 if (tile && !is_2d(n) && emit_packed_load(i)) break;
+                if (word_group[i] == static_cast<int>(i)) {  // the group's words, before its first load
+                    const NarrowAt at = narrow_at(n);
+                    const int words = group_words[i];
+                    for (int v = 0; v * 4 < words; ++v) {
+                        const std::string_view type = words == 2 ? "uint2" : "uint4";
+                        indent();
+                        add("const ", type, " plgpu_w", i, "_", v, " = *(const ", type, "*)&", g.params[n.param].name,
+                            "[");
+                        put_as(at.base, "u32", false);
+                        add(" / ", at.per_word, "u + ", v * 4, "u];\n");
+                    }
+                }
                 define(i);
                 put_load(n, tile);
                 close_define(n);
@@ -2497,10 +2568,13 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 const std::size_t end = static_cast<std::size_t>(stages.end[i]);
                 const Node& e = g.nodes[end];
                 ref[end] = {.kind = Ref::local, .index = next_local++, .type = e.type};
-                declare_workgroup(ref[end].index, value_type(e.type), value_type(e.type),
+                const bool strips = staged[end] == Staged::tensor;
+                declare_workgroup(ref[end].index, value_type(e.type),
+                                  strips ? std::string_view("__align__(16) __half") : value_type(e.type),
                                   static_cast<unsigned>(e.size));
-                module_vars += "  // a computed block (row-major)\n";
-                workgroup_bytes += e.size * 4;
+                module_vars += strips ? "  // a computed block (its transpose in strips 8 wide)\n"
+                                      : "  // a computed block (row-major)\n";
+                workgroup_bytes += e.size * (strips ? 2 : 4);
                 if (staged_read) barrier();
                 uses_tid = true;
                 const int step = stages.step[i];  // elements si .. si + step - 1 per step
@@ -2536,6 +2610,27 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 const int end = lane ? stages.end[static_cast<std::size_t>(n.b)] : static_cast<int>(i);
                 const Node& e = g.nodes[static_cast<std::size_t>(end)];
                 const int rows = e.size / e.cols;
+                if (staged[static_cast<std::size_t>(end)] == Staged::tensor) {  // the step's 8 halves in one write
+                    stage_values[lane ? n.imm_i : 0] = n.a;
+                    if (lane) break;
+                    uses_pair = true;
+                    indent();
+                    body += "*(uint4*)&";
+                    put(end, false);
+                    add("[(si % ", rows, "u / 8u * ", e.cols, "u + si / ", rows, "u) * 8u] = make_uint4(");
+                    for (int w = 0; w < 8; ++w) {
+                        // a cast's operand itself: the cast's value has been converted back to float
+                        const Node& v = g.nodes[stage_values[w]];
+                        body += w % 2 == 0 ? "plgpu_pair(__float2half_rn(" : "__float2half_rn(";
+                        put_as(v.op == Op::cast && g.nodes[v.a].type == Type::f32 ? v.a : stage_values[w], "f32",
+                               false);
+                        body += w % 2 == 0 ? "), " : w < 7 ? ")), " : "))";
+                    }
+                    body += ");\n";
+                    close_brace();
+                    staged_written = true;
+                    break;
+                }
                 std::string_view at = "si";
                 if (lane) {
                     constexpr std::string_view kLanes[] = {"si",        "(si + 1u)", "(si + 2u)", "(si + 3u)",
