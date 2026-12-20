@@ -1,11 +1,14 @@
-// Qwen3's tokenizer from tokenizer.json: byte-level BPE (GPT-2 style), as Hugging Face's `tokenizers` runs it.
+// Qwen3's and Llama 3's tokenizers from tokenizer.json: byte-level BPE (GPT-2 style), as Hugging Face's `tokenizers`
+// runs it.
 //
 // Encoding a text:
 //   1. split out added tokens (<|im_start|>, <think>, ...), which map straight to their ids;
-//   2. split the rest into pieces with Qwen2's pre-tokenizer pattern
+//   2. split the rest into pieces with the pre-tokenizer pattern
 //        (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-//      (implemented as a scanner below, alternative by alternative);
-//   3. map each piece's bytes to printable characters (bytes_to_unicode), then apply BPE merges, lowest rank first;
+//      (implemented as a scanner below, alternative by alternative); Llama 3 has \p{N}{1,3};
+//   3. map each piece's bytes to printable characters (bytes_to_unicode), then apply BPE merges, lowest rank first.
+//   With
+//      ignore_merges (Llama 3), a piece that is a token as a whole is that token;
 //   4. look each resulting symbol up in the vocabulary.
 // Decoding maps each token's characters back to bytes.
 // shortcut: tokenizer.json's NFC normalizer isn't applied; text is assumed to be NFC already (true of ASCII and of
@@ -26,7 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace qwen3 {
+namespace llm {
 
 class Tokenizer {
 public:
@@ -70,6 +73,10 @@ public:
         }
         // Longest first, so a match is never a prefix of a longer added token.
         std::ranges::sort(t.added_, [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        const json::Value* ignore = (*model)["ignore_merges"];
+        const bool* whole = ignore ? std::get_if<bool>(&ignore->v) : nullptr;
+        t.whole_pieces_ = whole && *whole;
+        t.digits_per_piece_ = digits_per_piece((*doc)["pre_tokenizer"]);
         t.build_byte_maps();
         return t;
     }
@@ -116,6 +123,20 @@ private:
     std::vector<std::pair<std::string, int>> added_;
     std::string byte_to_char_[256];  // byte -> its printable character, UTF-8
     std::unordered_map<unsigned, unsigned char> char_to_byte_;
+    bool whole_pieces_ = false;
+    std::size_t digits_per_piece_ = 1;
+
+    // From the split pattern, the only part of it that differs between the models.
+    static std::size_t digits_per_piece(const json::Value* pre_tokenizer) {
+        const json::Value* steps = pre_tokenizer ? (*pre_tokenizer)["pretokenizers"] : nullptr;
+        if (!steps || !steps->array()) return 1;
+        for (const json::Value& step : *steps->array()) {
+            const json::Value* pattern = step["pattern"];
+            const json::Value* regex = pattern ? (*pattern)["Regex"] : nullptr;
+            if (regex && regex->string() && regex->string()->contains("\\p{N}{1,3}")) return 3;
+        }
+        return 1;
+    }
 
     // False if `id` isn't a usable token id.
     bool add(const std::string& token, std::optional<std::size_t> id) {
@@ -211,8 +232,10 @@ private:
                     end = k;
                 }
             }
-            // 3. \p{N}: one digit
-            if (end == i && cls_digit(i)) end = i + 1;
+            // 3. \p{N} or \p{N}{1,3}
+            if (end == i) {
+                while (end - i < digits_per_piece_ && cls_digit(end)) ++end;
+            }
             // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
             if (end == i) {
                 std::size_t k = i;
@@ -247,7 +270,9 @@ private:
 
     void bpe(std::string_view piece, std::vector<int>& ids) const {
         std::vector<std::string> symbols;
-        for (char c : piece) symbols.push_back(byte_to_char_[static_cast<unsigned char>(c)]);
+        std::string whole;
+        for (char c : piece) whole += symbols.emplace_back(byte_to_char_[static_cast<unsigned char>(c)]);
+        if (auto it = ids_.find(whole); whole_pieces_ && it != ids_.end()) return ids.push_back(it->second);
         while (symbols.size() > 1) {
             int best_rank = INT_MAX;
             std::size_t best = 0;
@@ -276,4 +301,4 @@ private:
     }
 };
 
-}  // namespace qwen3
+}  // namespace llm

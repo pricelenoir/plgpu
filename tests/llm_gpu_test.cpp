@@ -1,17 +1,18 @@
-// Qwen3's decode layer (head dim 128, per-head QK-norm, RoPE theta 1e6) on every runtime vs. a double-precision CPU
-// reference of Hugging Face's Qwen3DecoderLayer. 2 layers with random weights, f32, 8 steps; each step's output must be
-// within max |gpu - ref| / max |ref| <= 1e-4 (the decode test's metric).
-// The reference reads the checkpoint-form weights (LayerWeights), so the load-time preparation (stacking, norm folding,
-// gate/up interleaving in upload_layer) is checked too.
-// The prefill (prefill_block.hpp) of prompts of 1, 40, 64 and 100 rows, f32 and q4, against the same rows run through
-// the decode step one at a time: the last row's output and both KV caches at positions < P, <= 1e-4. Also with half
-// weight scratch on Metal, <= 1e-3 (rounding each weight to half: ~2e-4 per GEMM); half flash attention inputs bring it
-// to ~6-7e-4. Half KV caches and the half prefill (WebGPU's shapes) run on OpenCL and CUDA too.
+// The LLM example's decode layers on every runtime vs. a double-precision CPU reference of Hugging Face's
+// Qwen3DecoderLayer and LlamaDecoderLayer: Qwen3's (head dim 128, per-head QK-norm, 2 query heads per KV head), and a
+// smaller one of Llama 3.2's kind (head dim 64, no QK-norm, 4 query heads per KV head, rescaled RoPE). 2 layers with
+// random weights, f32, 8 steps; each step's output must be within max |gpu - ref| / max |ref| <= 1e-4 (the decode
+// test's metric). The reference reads the checkpoint-form weights (LayerWeights), so the load-time preparation
+// (stacking, norm folding, gate/up interleaving in upload_layer) is checked too. The prefill (prefill_block.hpp) of
+// prompts of 1, 40, 64 and 100 rows, f32 and q4, against the same rows run through the decode step one at a time: the
+// last row's output and both KV caches at positions < P, <= 1e-4. Also with half weight scratch on Metal, <= 1e-3
+// (rounding each weight to half: ~2e-4 per GEMM); half flash attention inputs bring it to ~6-7e-4. Half KV caches and
+// the half prefill (WebGPU's shapes) run on OpenCL and CUDA too.
 #include "backends.hpp"
 #include "block_harness.hpp"
 #include "gpu_test.hpp"
 
-#include "../examples/qwen3/model.hpp"
+#include "../examples/llm/model.hpp"
 #include "../kernels/prefill_block.hpp"
 
 #include <cmath>
@@ -27,9 +28,14 @@ namespace {
 using plgpu_test::unwrap;
 
 namespace k = plgpu_kernels;
-using S = qwen3::Shape;
 constexpr auto F = k::Format::f32;
 constexpr int kLayers = 2, kSteps = 8;
+
+struct SmallLlama : llm::Llama32 {
+    static constexpr const char* kName = "small Llama";
+    static constexpr int kModel = 512, kHeads = 16, kKvHeads = 4, kInter = 1024;
+    static constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;
+};
 
 std::vector<float> random(std::size_t n, float lo, float hi, std::mt19937& rng) {
     std::uniform_real_distribution<float> dist(lo, hi);
@@ -38,15 +44,17 @@ std::vector<float> random(std::size_t n, float lo, float hi, std::mt19937& rng) 
     return v;
 }
 
-qwen3::LayerWeights random_layer(std::mt19937& rng) {
+template <class S>
+llm::LayerWeights random_layer(std::mt19937& rng) {
     const std::size_t d = S::kModel, q = S::kHeads * S::kHeadDim, kv = S::kKvHeads * S::kHeadDim, i = S::kInter;
     auto norm = [&](std::size_t n) { return random(n, 0.5f, 1.5f, rng); };
     auto mat = [&](std::size_t out, std::size_t in) { return random(out * in, -0.05f, 0.05f, rng); };
-    return {norm(d),   mat(q, d), mat(kv, d), mat(kv, d), norm(S::kHeadDim), norm(S::kHeadDim),
+    const std::size_t qk = S::kQkNorm ? S::kHeadDim : 0;
+    return {norm(d),   mat(q, d), mat(kv, d), mat(kv, d), norm(qk), norm(qk),
             mat(d, q), norm(d),   mat(i, d),  mat(i, d),  mat(d, i)};
 }
 
-// ---- CPU reference: Hugging Face's Qwen3DecoderLayer for one token, in double ----
+// ---- CPU reference: one token through Hugging Face's layer, in double ----
 
 using Vec = std::vector<double>;
 
@@ -59,6 +67,7 @@ Vec matvec(const std::vector<float>& w, const Vec& x) {
 }
 
 // RMSNorm of x[off, off + n) with weight g, in place.
+template <class S>
 void rms_norm(Vec& x, std::size_t off, std::size_t n, const std::vector<float>& g) {
     double ss = 0;
     for (std::size_t i = 0; i < n; ++i) ss += x[off + i] * x[off + i];
@@ -67,11 +76,13 @@ void rms_norm(Vec& x, std::size_t off, std::size_t n, const std::vector<float>& 
 }
 
 // rotate_half RoPE on every head of x at position pos.
+template <class S>
 void rope(Vec& x, int heads, int pos) {
     constexpr int kHalf = S::kHeadDim / 2;
+    static const std::vector<double> frequencies = S::rope_frequencies();
     for (int h = 0; h < heads; ++h) {
         for (int i = 0; i < kHalf; ++i) {
-            const double a = pos * std::pow(S::kRopeTheta, -2.0 * i / S::kHeadDim);
+            const double a = pos * frequencies[std::size_t(i)];
             double& x0 = x[std::size_t(h * S::kHeadDim + i)];
             double& x1 = x[std::size_t(h * S::kHeadDim + i + kHalf)];
             const double r0 = x0 * std::cos(a) - x1 * std::sin(a), r1 = x1 * std::cos(a) + x0 * std::sin(a);
@@ -85,15 +96,18 @@ struct RefCache {
     std::vector<Vec> k, v;  // per position: [kv_heads * head_dim]
 };
 
-Vec reference_layer(const qwen3::LayerWeights& w, RefCache& cache, const Vec& x, int pos) {
+template <class S>
+Vec reference_layer(const llm::LayerWeights& w, RefCache& cache, const Vec& x, int pos) {
     constexpr std::size_t kHd = S::kHeadDim;
     Vec xn = x;
-    rms_norm(xn, 0, xn.size(), w.input_norm);
+    rms_norm<S>(xn, 0, xn.size(), w.input_norm);
     Vec q = matvec(w.wq, xn), kk = matvec(w.wk, xn), v = matvec(w.wv, xn);
-    for (int h = 0; h < S::kHeads; ++h) rms_norm(q, std::size_t(h) * kHd, kHd, w.q_norm);
-    for (int h = 0; h < S::kKvHeads; ++h) rms_norm(kk, std::size_t(h) * kHd, kHd, w.k_norm);
-    rope(q, S::kHeads, pos);
-    rope(kk, S::kKvHeads, pos);
+    if (S::kQkNorm) {
+        for (int h = 0; h < S::kHeads; ++h) rms_norm<S>(q, std::size_t(h) * kHd, kHd, w.q_norm);
+        for (int h = 0; h < S::kKvHeads; ++h) rms_norm<S>(kk, std::size_t(h) * kHd, kHd, w.k_norm);
+    }
+    rope<S>(q, S::kHeads, pos);
+    rope<S>(kk, S::kKvHeads, pos);
     cache.k.push_back(kk);
     cache.v.push_back(v);
 
@@ -117,7 +131,7 @@ Vec reference_layer(const qwen3::LayerWeights& w, RefCache& cache, const Vec& x,
     Vec h1 = matvec(w.wo, attn);
     for (std::size_t i = 0; i < h1.size(); ++i) h1[i] += x[i];
     Vec hn = h1;
-    rms_norm(hn, 0, hn.size(), w.post_norm);
+    rms_norm<S>(hn, 0, hn.size(), w.post_norm);
     const Vec gate = matvec(w.w_gate, hn), up = matvec(w.w_up, hn);
     Vec act(gate.size());
     for (std::size_t i = 0; i < act.size(); ++i) act[i] = gate[i] / (1.0 + std::exp(-gate[i])) * up[i];
@@ -141,7 +155,7 @@ std::vector<float> floats(const std::vector<T>& v) {
 }
 
 // KV: the caches' precision. Half rounds K and V to 11 significant bits (relative 4.9e-4), so its tolerance is wider.
-template <template <auto> class KernelT, k::Precision KV = k::Precision::f32, class Device>
+template <class S, template <auto> class KernelT, k::Precision KV = k::Precision::f32, class Device>
 bool run(const char* name, const Device& dev) {
     auto kernels = k::load_decode_kernels<KernelT, F, S, KV>(dev);
     if (!kernels) {
@@ -149,14 +163,14 @@ bool run(const char* name, const Device& dev) {
         return false;
     }
     std::mt19937 rng(2026);
-    std::vector<qwen3::LayerWeights> weights;
-    for (int l = 0; l < kLayers; ++l) weights.push_back(random_layer(rng));
-    const k::RopeTables tables = k::rope_tables(S::kRopeTheta, S::kHeadDim, k::kDecodeMaxLen);
+    std::vector<llm::LayerWeights> weights;
+    for (int l = 0; l < kLayers; ++l) weights.push_back(random_layer<S>(rng));
+    const k::RopeTables tables = k::rope_tables(S::rope_frequencies(), k::kDecodeMaxLen);
     using Buffers = decltype(k::make_decode_buffers<F, S, KV>(dev));
     std::vector<Buffers> layers;
     for (int l = 0; l < kLayers; ++l) {
         layers.push_back(k::make_decode_buffers<F, S, KV>(dev));
-        qwen3::upload_layer<F>(dev, layers.back(), weights[std::size_t(l)], tables);
+        llm::upload_layer<S, F>(dev, layers.back(), weights[std::size_t(l)], tables);
     }
     std::vector<RefCache> caches(kLayers);
     constexpr double kTolerance = KV == k::Precision::f16 ? 2e-3 : 1e-4;
@@ -182,14 +196,14 @@ bool run(const char* name, const Device& dev) {
         }
         Vec ref(x.begin(), x.end());
         for (int l = 0; l < kLayers; ++l)
-            ref = reference_layer(weights[std::size_t(l)], caches[std::size_t(l)], ref, pos);
+            ref = reference_layer<S>(weights[std::size_t(l)], caches[std::size_t(l)], ref, pos);
         const std::vector<float> got = dev.download(layers.back().y);
         const double err = plgpu_test::max_scaled_error(got, ref);
         worst = std::max(worst, err);
         ok &= err <= kTolerance;
     }
-    std::println("{} {}{}: {} layers x {} steps, worst max_scaled_error {:.2e} (<= {:.0e})", ok ? "ok  " : "FAIL", name,
-                 KV == k::Precision::f16 ? ", half KV cache" : "", kLayers, kSteps, worst, kTolerance);
+    std::println("{} {} {}{}: {} layers x {} steps, worst max_scaled_error {:.2e} (<= {:.0e})", ok ? "ok  " : "FAIL",
+                 name, S::kName, KV == k::Precision::f16 ? ", half KV cache" : "", kLayers, kSteps, worst, kTolerance);
     return ok;
 }
 
@@ -202,7 +216,7 @@ constexpr k::PrefillConfig kMetalF32{k::Precision::f32, 32, 16, 128, 64, 16, 256
 constexpr k::PrefillConfig kPortableHalf{k::Precision::f16, 16, 16, 256, 64, 32, 128, k::WeightLayout::panels,
                                          k::Precision::f16};
 
-template <k::Format Fmt, template <auto> class KernelT, k::PrefillConfig C, class Device>
+template <class S, k::Format Fmt, template <auto> class KernelT, k::PrefillConfig C, class Device>
 bool run_prefill(const char* name, const Device& dev) {
     auto dk = k::load_decode_kernels<KernelT, Fmt, S, C.kv_cache>(dev);
     auto pk = k::load_prefill_kernels<KernelT, Fmt, S, C>(dev);
@@ -211,15 +225,15 @@ bool run_prefill(const char* name, const Device& dev) {
         return false;
     }
     std::mt19937 rng(7);
-    std::vector<qwen3::LayerWeights> weights;
-    for (int l = 0; l < kLayers; ++l) weights.push_back(random_layer(rng));
-    const k::RopeTables tables = k::rope_tables(S::kRopeTheta, S::kHeadDim, k::kDecodeMaxLen);
+    std::vector<llm::LayerWeights> weights;
+    for (int l = 0; l < kLayers; ++l) weights.push_back(random_layer<S>(rng));
+    const k::RopeTables tables = k::rope_tables(S::rope_frequencies(), k::kDecodeMaxLen);
     using Buffers = decltype(k::make_decode_buffers<Fmt, S, C.kv_cache>(dev));
     auto make = [&] {
         std::vector<Buffers> ls;
         for (int l = 0; l < kLayers; ++l) {
             ls.push_back(k::make_decode_buffers<Fmt, S, C.kv_cache>(dev));
-            qwen3::upload_layer<Fmt>(dev, ls.back(), weights[std::size_t(l)], tables);
+            llm::upload_layer<S, Fmt>(dev, ls.back(), weights[std::size_t(l)], tables);
         }
         return ls;
     };
@@ -287,10 +301,31 @@ bool run_prefill(const char* name, const Device& dev) {
         const double tolerance = C.precision == k::Precision::f16 ? 2e-3 : 1e-4;
         const bool pass = worst <= tolerance;
         ok &= pass;
-        std::println("{} {} prefill {}{}: {} rows vs. the decode step, worst max_scaled_error {:.2e} (<= {:.0e})",
-                     pass ? "ok  " : "FAIL", name, plgpu::kernel_name<k::embed_rows<Fmt>>() + 11,
+        std::println("{} {} {} prefill {}{}: {} rows vs. the decode step, worst max_scaled_error {:.2e} (<= {:.0e})",
+                     pass ? "ok  " : "FAIL", name, S::kName, plgpu::kernel_name<k::embed_rows<Fmt>>() + 11,
                      C.precision == k::Precision::f16 ? ", half weights, attention and KV cache" : "", prompt, worst,
                      tolerance);
+    }
+    return ok;
+}
+
+template <class S, template <auto> class KernelT, class Device>
+bool run_model(const char* name, const Device& dev) {
+    bool ok = run<S, KernelT>(name, dev);
+    if constexpr (!plgpu_test::kIsWebGpu<Device>) ok &= run<S, KernelT, k::Precision::f16>(name, dev);
+    auto prefill = [&]<k::PrefillConfig C> {
+        ok &= run_prefill<S, k::Format::f32, KernelT, C>(name, dev);
+        ok &= run_prefill<S, k::Format::q4, KernelT, C>(name, dev);
+    };
+    if constexpr (plgpu_test::kIsMetal<Device>) {
+        prefill.template operator()<kMetalF32>();
+        prefill.template operator()<k::kMetalPrefill>();
+    } else {
+        prefill.template operator()<k::kWebGpuPrefill>();
+        if constexpr (!plgpu_test::kIsWebGpu<Device>) prefill.template operator()<kPortableHalf>();
+        if constexpr (!plgpu_test::kIsWebGpu<Device> && !plgpu_test::kIsOpenCl<Device>) {
+            prefill.template operator()<k::kCudaPrefill>();
+        }
     }
     return ok;
 }
@@ -299,24 +334,8 @@ bool run_prefill(const char* name, const Device& dev) {
 
 int main() {
     const bool ok = plgpu_test::on_every_backend([]<template <auto> class KernelT>(const char* name, const auto& dev) {
-        using Device = std::remove_cvref_t<decltype(dev)>;
-        bool ok = run<KernelT>(name, dev);
-        if constexpr (!plgpu_test::kIsWebGpu<Device>) ok &= run<KernelT, k::Precision::f16>(name, dev);
-        auto prefill = [&]<k::PrefillConfig C> {
-            ok &= run_prefill<k::Format::f32, KernelT, C>(name, dev);
-            ok &= run_prefill<k::Format::q4, KernelT, C>(name, dev);
-        };
-        if constexpr (plgpu_test::kIsMetal<Device>) {
-            prefill.template operator()<kMetalF32>();
-            prefill.template operator()<k::kMetalPrefill>();
-        } else {
-            prefill.template operator()<k::kWebGpuPrefill>();
-            if constexpr (!plgpu_test::kIsWebGpu<Device>) prefill.template operator()<kPortableHalf>();
-            if constexpr (!plgpu_test::kIsWebGpu<Device> && !plgpu_test::kIsOpenCl<Device>) {
-                prefill.template operator()<k::kCudaPrefill>();
-            }
-        }
-        return ok;
+        const bool small = run_model<SmallLlama, KernelT>(name, dev);
+        return run_model<llm::Qwen3, KernelT>(name, dev) && small;
     });
     return plgpu_test::finish(ok);
 }

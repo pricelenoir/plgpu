@@ -1,7 +1,7 @@
-// Where a Qwen3-0.6B token's time goes (Metal, real weights), and a 376-token prefill's. Per format: GPU time per token
-// (32 tokens at position 400 in one submission), CPU time to encode one token, and each kernel's in-context share: the
-// submission's time minus its time without every dispatch of that kernel, interleaved over 8 rounds. Then the same
-// breakdown for one prefill submission.
+// Where a token's time goes (Qwen3-0.6B or Llama 3.2 1B, real weights, Metal), and a 376-token prefill's. Per format:
+// GPU time per token (32 tokens at position 400 in one submission), CPU time to encode one token, and each kernel's
+// in-context share: the submission's time minus its time without every dispatch of that kernel, interleaved over 8
+// rounds. Then the same breakdown for one prefill submission.
 // --webgpu profiles q4 and bf16 on the WebGPU runtime instead. WebGPU times are wall clock around submit
 // and wait (timestamp queries are optional there), so its token numbers include the CPU's encode and submit.
 // --no-bounds-checks (with --webgpu) turns off naga's runtime bounds checks, to measure their share. That's undefined
@@ -9,20 +9,19 @@
 // --cuda profiles every format on the CUDA runtime, also wall clock. --opencl profiles q4 and bf16 on the OpenCL
 // runtime, also wall clock, with the CLI's half configuration.
 // --no-subgroups (with --webgpu) reduces through workgroup memory instead of subgroup operations.
-// Run: build/default/qwen3_profile third_party/qwen3-0.6b [--webgpu [--no-bounds-checks] [--no-subgroups] | --opencl |
+// Run: build/default/llm_profile third_party/qwen3-0.6b [--webgpu [--no-bounds-checks] [--no-subgroups] | --opencl |
 // --cuda]. Without a flag it uses the first runtime of Metal and CUDA that the build has.
 #include "bench_util.hpp"
 
 #include "runtimes.hpp"
 
-#include "../examples/qwen3/model.hpp"
+#include "../examples/llm/model.hpp"
 #include "../kernels/prefill_block.hpp"
 
 #include <map>
 
 using namespace plgpu_bench;
 namespace k = plgpu_kernels;
-using S = qwen3::Shape;
 
 // Forwards every dispatch except those of the kernel named `skip` ("" skips none).
 template <class Device>
@@ -102,11 +101,11 @@ void breakdown(const Device& dev, const char* what, Encode&& encode, double per,
     }
 }
 
-template <k::Format F, template <auto> class KernelT, k::PrefillConfig kP, class Device>
-void profile(const Device& dev, const char* dir) {
+template <class S, k::Format F, template <auto> class KernelT, k::PrefillConfig kP, class Device>
+void profile_format(const Device& dev, const char* dir) {
     auto kn = or_die(k::load_token_kernels<KernelT, F, S, kP.kv_cache>(dev));
     auto pk = or_die(k::load_prefill_kernels<KernelT, F, S, kP>(dev));
-    auto m = or_die(qwen3::load<F, kP.kv_cache>(dev, dir, kPos + kTokens + 1));
+    auto m = or_die(llm::load<S, F, kP.kv_cache>(dev, dir, kPos + kTokens + 1));
     const char* name = plgpu::kernel_name<k::gemv_decode<F>>() + 12;
     // Generation: 32 tokens at positions 400.., per token.
     auto tokens = [&](auto& b) {
@@ -129,6 +128,14 @@ void profile(const Device& dev, const char* dir) {
     auto pb = k::make_prefill_buffers<S, kP>(dev, kPrompt);
     auto prefill = [&](auto& b) { or_die(k::encode_prefill<F>(b, pk, kn, m, pb, kPrompt)); };
     breakdown(dev, std::format("{} prefill of {} tokens", name, kPrompt).c_str(), prefill, 1.0, 0.0);
+}
+
+template <k::Format F, template <auto> class KernelT, k::PrefillConfig kP, class Device>
+void profile(const Device& dev, const char* dir) {
+    or_die(llm::with_model(dir, [&]<class S> {
+        profile_format<S, F, KernelT, kP>(dev, dir);
+        return 0;
+    }));
 }
 
 int main(int argc, char** argv) {
@@ -179,6 +186,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
-    die("usage: qwen3_profile <model dir> [--webgpu [--no-bounds-checks] [--no-subgroups] | --opencl | --cuda], with a "
+    die("usage: llm_profile <model dir> [--webgpu [--no-bounds-checks] [--no-subgroups] | --opencl | --cuda], with a "
         "backend this build has");
 }

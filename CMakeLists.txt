@@ -141,11 +141,11 @@ plgpu_test(format_test tests/format_test.cpp)
 plgpu_test(msl_golden_test tests/msl_golden_test.cpp)
 target_compile_definitions(msl_golden_test PRIVATE PLGPU_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
                                                    PLGPU_ACTUAL_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-# The Qwen3 example's tokenizer and file readers.
-plgpu_test(qwen3_files_test tests/qwen3_files_test.cpp)
-target_compile_definitions(qwen3_files_test PRIVATE
+# The LLM example's tokenizer and file readers.
+plgpu_test(llm_files_test tests/llm_files_test.cpp)
+target_compile_definitions(llm_files_test PRIVATE
   PLGPU_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data"
-  PLGPU_QWEN3_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/qwen3-0.6b")
+  PLGPU_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 
 # Kernels that must be rejected at compile time with a specific message. Each test runs the compiler and
 # passes if the output contains the expected text.
@@ -240,12 +240,12 @@ plgpu_test(survey_gpu_test tests/survey_gpu_test.cpp ${all_backends})  # kernels
 plgpu_test(block_gpu_test tests/block_gpu_test.cpp ${all_backends})  # a whole transformer block
 plgpu_test(decode_gpu_test tests/decode_gpu_test.cpp ${all_backends})  # decode steps in every weight format
 plgpu_test(token_loop_gpu_test tests/token_loop_gpu_test.cpp ${all_backends})  # sampling on the GPU, several layers
-plgpu_test(qwen3_gpu_test tests/qwen3_gpu_test.cpp ${all_backends})  # Qwen3's layer: head dim 128, QK-norm
+plgpu_test(llm_gpu_test tests/llm_gpu_test.cpp ${all_backends})  # Qwen3's layer, and one of Llama's kind
 plgpu_test(tune_gpu_test tests/tune_gpu_test.cpp ${all_backends})  # plgpu/tune.hpp
 if(gpu_backends)
   plgpu_test(flash_gpu_test tests/flash_gpu_test.cpp ${gpu_backends})  # 2048 tokens: too slow on the emulator
-  plgpu_program(qwen3 examples/qwen3/qwen3.cpp ${gpu_backends})  # generate text with Qwen3-0.6B
-  plgpu_program(qwen3_profile bench/qwen3_profile.cpp ${gpu_backends})  # the time of each of its kernels
+  plgpu_program(llm examples/llm/llm.cpp ${gpu_backends})  # generate text with Qwen3-0.6B or Llama 3.2 1B
+  plgpu_program(llm_profile bench/llm_profile.cpp ${gpu_backends})  # the time of each of its kernels
 endif()
 
 # webgpu_gpu_test.cpp checks every kernel on one runtime. On a Mac it also compares flash attention with Metal's.

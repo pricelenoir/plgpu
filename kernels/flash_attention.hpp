@@ -59,8 +59,9 @@ FlashArgsT<P> flash_args(const AttentionShape& s, plgpu::out<precision_t<P>> out
             .scale = s.scale()};
 }
 
+// The best configuration differs per backend; prefill_block.hpp's PrefillConfigs hold the prefill's.
 // Prob: the precision of the probabilities in p . v. Halves let CUDA run that product on its tensor cores.
-template <int BQ, int BK, int HD, int T, Precision Prob = Precision::f32, Precision P>
+template <int BQ, int BK, int HD, int T, Precision Prob = Precision::f32, Precision P = Precision::f32>
 constexpr void flash_attention_block(plgpu::program<T>& t, const FlashArgsT<P>& p) {
     constexpr float kNegInf = -std::numeric_limits<float>::infinity();
     // Rows that start at multiples of 8 values let CUDA copy blocks of halves 16 bytes at a time.
@@ -103,13 +104,6 @@ constexpr void flash_attention(plgpu::program<256>& t, const FlashArgs& p) {
 // limit. Same kFlashQueries, so dispatch grids don't change.
 constexpr void flash_attention_webgpu(plgpu::program<256>& t, const FlashArgs& p) {
     flash_attention_block<kFlashQueries, 16, 64, 256>(t, p);
-}
-
-// Head dim 128 (Qwen3's prefill). The best configuration differs per backend, so it's a parameter; prefill_block.hpp's
-// PrefillConfigs hold the choices.
-template <int BQ, int BK, int T, Precision P, Precision Prob = Precision::f32>
-constexpr void flash_attention_hd128(plgpu::program<T>& t, const FlashArgsT<P>& p) {
-    flash_attention_block<BQ, BK, 128, T, Prob>(t, p);
 }
 
 // Other configurations, for the sweeps. 32x16x256 and 16x32x128 convert layouts through threadgroup memory;

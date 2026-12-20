@@ -1,4 +1,4 @@
-// A minimal JSON reader for the two files the Qwen3 example reads: safetensors headers and tokenizer.json. It parses
+// A minimal JSON reader for the two files this example reads: safetensors headers and tokenizer.json. It parses
 // the whole text into a tree; objects keep their members in file order. Errors come back as std::nullopt (no
 // exceptions).
 #pragma once
@@ -14,7 +14,7 @@
 #include <variant>
 #include <vector>
 
-namespace qwen3::json {
+namespace llm::json {
 
 struct Value;
 using Array = std::vector<Value>;
@@ -244,4 +244,4 @@ private:
 
 inline std::optional<Value> parse(std::string_view text) { return detail::Parser(text).document(); }
 
-}  // namespace qwen3::json
+}  // namespace llm::json

@@ -1,6 +1,6 @@
 // Reading tensors from a .safetensors file: 8 bytes of little-endian header length, a JSON header mapping each
 // tensor's name to {"dtype", "shape", "data_offsets": [begin, end]}, then the raw data (offsets count from the end of
-// the header). Only what Qwen3's checkpoint uses: BF16 and F32 tensors, read as float.
+// the header). Only what the checkpoints here use: BF16 and F32 tensors, read as float.
 #pragma once
 
 #include "json.hpp"
@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace qwen3 {
+namespace llm {
 
 class SafeTensors {
 public:
@@ -101,4 +101,4 @@ private:
     std::unordered_map<std::string, Tensor> tensors_;
 };
 
-}  // namespace qwen3
+}  // namespace llm

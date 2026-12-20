@@ -1,11 +1,11 @@
-// Prefill: a whole prompt through a QK-norm decoder (Qwen3) as GEMMs and flash attention, in one submission, filling
+// Prefill: a whole prompt through a decoder as GEMMs and flash attention, in one submission, filling
 // the decode path's KV caches and token buffer so generation continues with encode_token.
 //
 // A prompt of P tokens runs as T = round_up(P, 64) rows; rows P..T-1 repeat the last token. Per layer:
 //   dequant_weights x4: the layer's quantized matrices into f32 or half scratch (half except on WebGPU;
 //                      dequantizing while a GEMM stages its blocks is slower)
 //   xn = rms_norm(x)                       (weight of ones: the norm weight is folded into Wqkv)
-//   qkv = xn · Wqkvᵀ                       qkv_normed = qk_norm(qkv)
+//   qkv = xn · Wqkvᵀ                       qkv_normed = qk_norm(qkv)  (shapes with kQkNorm only)
 //   q = rope(q); k = rope(k), row-major and into the transposed K cache; v into the transposed V cache
 //   attn = flash_attention(q, k, v)        h = x + attn · Woᵀ   (half q, k, v except on WebGPU)
 //   hn = rms_norm(h)                       act = swiglu(hn · Wguᵀ)  (gate/up rows interleaved)
@@ -210,23 +210,26 @@ template <PrefillConfig C>
 inline constexpr auto kPrefillGemm =
     prefill_gemm<C.gemm_columns, C.gemm_k_step, C.gemm_threads, C.precision, C.gemm_weights>;
 
+template <class S, PrefillConfig C>
+inline constexpr auto kPrefillFlash = flash_attention_block<C.flash_queries, C.flash_keys, S::kHeadDim, C.flash_threads,
+                                                            C.flash_probabilities, C.precision>;
+
 template <template <auto> class KernelT, Format F, class S, PrefillConfig C>
 struct PrefillKernels {
     static constexpr Precision P = C.precision;
-    static_assert(S::kQkNorm && S::kHeadDim == 128, "the prefill is written for Qwen3's shape (QK-norm, head dim 128)");
     using shape = S;
     static constexpr PrefillConfig config = C;
     KernelT<prefill_dequant<F, C>()> dequant;
     KernelT<embed_rows<F>> embed;
     KernelT<prefill_norm<P>()> norm;
     KernelT<kPrefillGemm<C>> gemm;
-    KernelT<qk_norm<S::kHeadDim>> qk;
+    [[no_unique_address]] std::conditional_t<S::kQkNorm, KernelT<qk_norm<S::kHeadDim>>, NoKernel> qk;
     KernelT<attention_rope<C.kv_cache>()> rotary;  // into the K cache, precision C.kv_cache
     KernelT<attention_rope<P>()> rotary_attn;      // q and k for flash attention, in precision P
     KernelT<cache_store<C.kv_cache>> cache;
-    // V for flash attention: copied to half when P is half; read in place from qkv_normed when f32.
+    // V for flash attention: copied to half when P is half; read in place when f32.
     std::conditional_t<P == Precision::f16, KernelT<half_columns>, NoKernel> half_v;
-    KernelT<flash_attention_hd128<C.flash_queries, C.flash_keys, C.flash_threads, P, C.flash_probabilities>> flash;
+    KernelT<kPrefillFlash<S, C>> flash;
     KernelT<add> residual;
     KernelT<swiglu_interleaved<P>> swiglu;
     KernelT<copy_row> copy;
@@ -238,16 +241,15 @@ std::expected<PrefillKernels<KernelT, F, S, C>, std::string> load_prefill_kernel
     return gather<PrefillKernels<KernelT, F, S, C>>(
         dev.template load<prefill_dequant<F, C>()>(), dev.template load<embed_rows<F>>(),
         dev.template load<prefill_norm<P>()>(), dev.template load<kPrefillGemm<C>>(),
-        dev.template load<qk_norm<S::kHeadDim>>(), dev.template load<attention_rope<C.kv_cache>()>(),
+        load_if<S::kQkNorm, qk_norm<S::kHeadDim>>(dev), dev.template load<attention_rope<C.kv_cache>()>(),
         dev.template load<attention_rope<P>()>(), dev.template load<cache_store<C.kv_cache>>(),
-        load_if<P == Precision::f16, half_columns>(dev),
-        dev.template load<
-            flash_attention_hd128<C.flash_queries, C.flash_keys, C.flash_threads, P, C.flash_probabilities>>(),
+        load_if<P == Precision::f16, half_columns>(dev), dev.template load<kPrefillFlash<S, C>>(),
         dev.template load<add>(), dev.template load<swiglu_interleaved<P>>(), dev.template load<copy_row>());
 }
 
 // Activations for up to `rows` padded rows and a vector of ones (f32); flash attention's q, k, v and the weight
-// scratch (one layer's four matrices) in precision P. v is used only when P is half (f32 reads qkv_normed in place).
+// scratch (one layer's four matrices) in precision P. v is used only when P is half (f32 reads it in place), qkv_normed
+// only with QK-norm.
 template <class FBuffer, class PBuffer>
 struct PrefillBuffers {
     FBuffer x, y, qkv, qkv_normed, o, h, gu, mlp, ones;
@@ -266,7 +268,7 @@ auto make_prefill_buffers(const Device& dev, int max_prompt) {
     PrefillBuffers<decltype(f(1)), decltype(w(1))> b{.x = f(r * d),
                                                      .y = f(r * d),
                                                      .qkv = f(r * S::kQkv),
-                                                     .qkv_normed = f(r * S::kQkv),
+                                                     .qkv_normed = f(S::kQkNorm ? r * S::kQkv : 1),
                                                      .o = f(r * d),
                                                      .h = f(r * d),
                                                      .gu = f(r * 2 * S::kInter),
@@ -318,10 +320,11 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
         step(batch.dispatch(k.gemm, {.c = c, .a = a, .w = w, .m = rows, .n = n_out, .k = k_in},
                             Groups{n / 64, std::size_t(n_out / kColumns), 1}));
     };
+    const auto& qkv = S::kQkNorm ? b.qkv_normed : b.qkv;  // what attention reads
     auto rotary = [&](const auto& kernel, const auto& y, int heads, int col0, int ld_row, int ld_col) {
         step(batch.dispatch(kernel,
                             {.y = y,
-                             .x = b.qkv_normed,
+                             .x = qkv,
                              .cos_table = L.cos_table,
                              .sin_table = L.sin_table,
                              .heads = heads,
@@ -342,30 +345,30 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
 
     step(batch.dispatch(k.norm, {.y = b.xn, .x = in, .weight = b.ones, .n = kD, .eps = S::kEps}, n));
     gemm(b.qkv, b.xn, b.w_qkv, S::kQkv, kD);
-    step(batch.dispatch(k.qk,
-                        {.y = b.qkv_normed,
-                         .qkv = b.qkv,
-                         .q_weight = L.q_norm,
-                         .k_weight = L.k_norm,
-                         .heads = kH,
-                         .kv_heads = kKv,
-                         .eps = S::kEps},
-                        n * (kH + 2 * kKv)));
+    if constexpr (S::kQkNorm) {
+        step(batch.dispatch(k.qk,
+                            {.y = b.qkv_normed,
+                             .qkv = b.qkv,
+                             .q_weight = L.q_norm,
+                             .k_weight = L.k_norm,
+                             .heads = kH,
+                             .kv_heads = kKv,
+                             .eps = S::kEps},
+                            n * (kH + 2 * kKv)));
+    }
     rotary(k.rotary_attn, b.q, kH, 0, kQ, 1);
     rotary(k.rotary_attn, b.k, kKv, kQ, kK, 1);
     // The K cache is dimension-major: (row, col) at col * max_len + row.
     rotary(k.rotary, L.k_cache, kKv, kQ, 1, kDecodeMaxLen);
     step(batch.dispatch(
-        k.cache,
-        {.y = L.v_cache, .x = b.qkv_normed, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK, .ld_out = kDecodeMaxLen},
+        k.cache, {.y = L.v_cache, .x = qkv, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK, .ld_out = kDecodeMaxLen},
         n * kK));
     FlashArgsT<P> fa;
     if constexpr (P == Precision::f16) {
-        step(batch.dispatch(k.half_v, {.y = b.v, .x = b.qkv_normed, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK},
-                            n * kK));
+        step(batch.dispatch(k.half_v, {.y = b.v, .x = qkv, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK}, n * kK));
         fa = flash_args<P>({int(n), kH, kKv, kHd, /*ldv=*/kK, /*v_col0=*/0}, b.attn, b.q, b.k, b.v);
     } else {
-        fa = flash_args<P>({int(n), kH, kKv, kHd, S::kQkv, kQ + kK}, b.attn, b.q, b.k, b.qkv_normed);
+        fa = flash_args<P>({int(n), kH, kKv, kHd, S::kQkv, kQ + kK}, b.attn, b.q, b.k, qkv);
     }
     step(batch.dispatch(k.flash, fa, Groups{n / Kernels::config.flash_queries, std::size_t(kH), 1}));
     gemm(b.o, b.attn, b.w_o, kD, kQ);

@@ -142,15 +142,21 @@ build/tune_gemm tuned.hpp
 Your app includes `tuned.hpp` and loads `tuned::gemm`. [`examples/tune_gemm/`](examples/tune_gemm/tune_gemm.cpp) is a
 complete tuner.
 
-## Run Qwen3-0.6B
+## Run a language model
+
+[`examples/llm/`](examples/llm/llm.cpp) generates text with Qwen3-0.6B or Llama 3.2 1B, from Hugging Face's files:
 
 ```sh
 mkdir -p third_party/qwen3-0.6b
 for f in tokenizer.json model.safetensors; do
   curl -L -o third_party/qwen3-0.6b/$f https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/$f
 done
-./build/default/qwen3 third_party/qwen3-0.6b "What is the capital of France?"
+./build/default/llm third_party/qwen3-0.6b "What is the capital of France?"
 ```
+
+Llama needs the same two files from
+[meta-llama/Llama-3.2-1B-Instruct](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), after accepting its license
+there.
 
 | Option | Values |
 |---|---|

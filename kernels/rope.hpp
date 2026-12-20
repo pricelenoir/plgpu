@@ -64,21 +64,29 @@ constexpr void rope(plgpu::ctx& t, const RopeArgs& p) { rope_body(t, p); }
 // Half output (not WGSL), for the prefill's attention inputs.
 constexpr void rope_half(plgpu::ctx& t, const RopeArgsT<Precision::f16>& p) { rope_body(t, p); }
 
-// The host-built tables, [positions, head_dim / 2] each: angle(s, i) = s * theta^(-2i / head_dim).
+// Each pair's rotation per position, in radians: theta^(-2i / head_dim).
+inline std::vector<double> rope_frequencies(double theta, int head_dim) {
+    std::vector<double> f;
+    for (int i = 0; i < head_dim / 2; ++i) f.push_back(std::pow(theta, -2.0 * i / head_dim));
+    return f;
+}
+
+// The host-built tables, [positions, head_dim / 2] each: angle(s, i) = s * frequencies[i].
 struct RopeTables {
     std::vector<float> cos, sin;
 };
-inline RopeTables rope_tables(double theta, int head_dim, int positions) {
-    const int half = head_dim / 2;
+inline RopeTables rope_tables(const std::vector<double>& frequencies, int positions) {
     RopeTables t;
     for (int s = 0; s < positions; ++s) {
-        for (int i = 0; i < half; ++i) {
-            const double angle = s * std::pow(theta, -2.0 * i / head_dim);
-            t.cos.push_back(float(std::cos(angle)));
-            t.sin.push_back(float(std::sin(angle)));
+        for (double f : frequencies) {
+            t.cos.push_back(float(std::cos(s * f)));
+            t.sin.push_back(float(std::sin(s * f)));
         }
     }
     return t;
+}
+inline RopeTables rope_tables(double theta, int head_dim, int positions) {
+    return rope_tables(rope_frequencies(theta, head_dim), positions);
 }
 
 }  // namespace plgpu_kernels

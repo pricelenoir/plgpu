@@ -1,7 +1,7 @@
 // One decode step of the transformer block, in 7 dispatches: the new token's x -> y, appending its k and v to the KV
 // cache. The four projections read [out, in] weights in format F. The KV caches are transposed (dimension-major;
 // decode.hpp). Written once, as a template over the runtime (like transformer_block.hpp) and over the model's shape
-// (BlockShape, or Qwen3's with its QK-norm).
+// (BlockShape, or a real model's).
 //
 //   1  qkv  = Wqkv rmsnorm(x)                 gemv_norm         (RMSNorm fused into the GEMV)
 //   1b qkv  = qk_norm(qkv)                    qk_norm           (shapes with kQkNorm only: per-head RMSNorm of q, k)
@@ -35,7 +35,7 @@
 
 namespace plgpu_kernels {
 
-// KV: the KV caches' precision: half on Metal for Qwen3, f32 elsewhere.
+// KV: the KV caches' precision: half except on WebGPU for the real models.
 template <template <auto> class KernelT, Format F, class S = BlockShape, Precision KV = Precision::f32>
 struct DecodeKernels {
     using shape = S;
@@ -141,7 +141,8 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
     using Groups = typename std::remove_cvref_t<decltype(batch)>::Groups;
     constexpr int kD = S::kModel, kH = S::kHeads, kKv = S::kKvHeads, kHd = S::kHeadDim;
     constexpr int kQ = kH * kHd, kK = kKv * kHd;
-    static_assert(kH / kKv == kDecodeGroup, "decode.hpp's kernels are traced for this GQA group size");
+    constexpr int kPairs = kH / kDecodeHeads;
+    static_assert(kH % kDecodeHeads == 0 && kPairs % kKv == 0, "query heads must come in whole pairs per KV head");
     std::expected<void, std::string> r;
     auto step = [&](std::expected<void, std::string> e) {
         if (r && !e) r = std::move(e);
@@ -191,16 +192,18 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .sin_table = b.sin_table,
                          .pos = pos,
                          .max_len = kDecodeMaxLen,
+                         .pairs_per_kv = kPairs / kKv,
                          .scale = 1.0f / std::sqrt(float(kHd))},
-                        Groups{key_blocks, std::size_t(kKv), 1}));
+                        Groups{key_blocks, std::size_t(kPairs), 1}));
     step(batch.dispatch(k.values,
                         {.out = b.attn,
                          .scores = b.scores,
                          .block_max = b.block_max,
                          .v = b.v_cache,
                          .pos = pos,
-                         .max_len = kDecodeMaxLen},
-                        Groups{std::size_t(kHd / kValueDims), std::size_t(kKv), 1}));
+                         .max_len = kDecodeMaxLen,
+                         .pairs_per_kv = kPairs / kKv},
+                        Groups{std::size_t(kHd / kValueDims), std::size_t(kPairs), 1}));
     residual(b.w_o, b.attn, x, b.h, kD, kQ);
     // One program per (gate, up) row pair: S::kInter programs, each writing one act element.
     step(batch.dispatch(k.swiglu_gemv, norm_args(b.w_gu, b.h, b.act, 2 * S::kInter, kD), std::size_t(S::kInter)));

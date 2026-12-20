@@ -23,8 +23,8 @@
 namespace plgpu_kernels {
 
 inline constexpr int kDecodeMaxLen = 1024;  // KV cache positions
-// The head dimension is a template parameter of every kernel here (64 for BlockShape, 128 for Qwen3), compile-time so
-// the dot products unroll during tracing.
+// The head dimension is a template parameter of every kernel here (64 for BlockShape and Llama, 128 for Qwen3),
+// compile-time so the dot products unroll during tracing.
 
 // Per-head RMSNorm of q and k (Qwen3's QK-norm): y = x * rsqrt(mean(x^2) + eps) * g for each q head (g = q_weight) and
 // k head (g = k_weight) of qkv; v heads are copied. One one-simdgroup program per head of qkv, q, k and v heads all
@@ -87,14 +87,14 @@ constexpr void decode_append(plgpu::ctx& t, const DecodeAppendArgsT<P>& p) {
     t.store(p.k_cache, (c0 + kHalf) * p.max_len + p.pos, to_precision<P>(x1 * c + x0 * s), rotating);
 }
 
-// GQA (grouped-query attention): kDecodeGroup query heads share each KV head. One program serves a whole group, so
-// each K and V row is read once per step, not once per query head: at L = 1024 the caches are 2 MB each, ~10 us of
-// DRAM time apiece, and per-head programs read them twice.
-inline constexpr int kDecodeGroup = 2;
+// GQA (grouped-query attention): several query heads share each KV head. One program serves a pair of query heads, so
+// that the pair reads its K and V rows once. With 4 query heads per KV head, two pairs (pairs_per_kv = 2) read the same
+// rows.
+inline constexpr int kDecodeHeads = 2;  // query heads per program
 
-// scores[h, j] = scale * rope(q_h) . k_j for the group's query heads h and cached positions j <= pos. Grid: (key
-// block, KV head); one simdgroup per program, one key per thread, so a program covers 32 keys and the host dispatches
-// ceil((pos + 1) / 32) blocks per KV head. Each program rotates its query heads' q straight from the fused qkv output
+// scores[h, j] = scale * rope(q_h) . k_j for the pair's query heads h and cached positions j <= pos. Grid: (key
+// block, pair); one simdgroup per program, one key per thread, so a program covers 32 keys and the host dispatches
+// ceil((pos + 1) / 32) blocks per pair. Each program rotates its query heads' q straight from the fused qkv output
 // (every lane reads the same address, a broadcast), so q needs no RoPE dispatch or buffer. The dot product walks the
 // HeadDim / 2 rotated pairs as a runtime loop with an 8-way trace-time-unrolled body: 16 independent K loads per
 // iteration, each coalesced across the simdgroup (consecutive keys are contiguous in the transposed cache). A full
@@ -112,16 +112,17 @@ struct DecodeScoresArgsT {
     plgpu::in<float> sin_table;
     plgpu::uniform<int> pos;
     plgpu::uniform<int> max_len;
+    plgpu::uniform<int> pairs_per_kv;  // pairs of query heads that share one KV head
     plgpu::uniform<float> scale;
 };
 
 template <int HeadDim, Precision P = Precision::f32>
 constexpr void decode_scores(plgpu::program<32>& t, const DecodeScoresArgsT<P>& p) {
-    static_assert(kDecodeGroup == 2, "decode_scores spells out a group of 2 query heads");
+    static_assert(kDecodeHeads == 2, "decode_scores spells out 2 query heads");
     constexpr int kHalf = HeadDim / 2;
-    auto g = t.program_id(1);
-    auto kv_row = g * HeadDim;
-    auto q_col = g * (kDecodeGroup * HeadDim);                       // the group's first query head
+    auto pair = t.program_id(1);
+    auto kv_row = pair / p.pairs_per_kv * HeadDim;
+    auto q_col = pair * (kDecodeHeads * HeadDim);                    // the pair's first query head
     auto j = t.program_id(0) * kScoreKeys + t.arange<kScoreKeys>();  // < max_len: blocks never pass the cache's end
     auto dots =
         t.for_range(0, kHalf, kScoreUnroll, std::tuple{t.zeros<float, kScoreKeys>(), t.zeros<float, kScoreKeys>()},
@@ -143,7 +144,7 @@ constexpr void decode_scores(plgpu::program<32>& t, const DecodeScoresArgsT<P>& 
                         return std::tuple{a0, a1};
                     });
     auto a0 = std::get<0>(dots), a1 = std::get<1>(dots);
-    auto h0 = g * kDecodeGroup;
+    auto h0 = pair * kDecodeHeads;
     auto live = j <= p.pos;
     auto s0 = a0 * p.scale, s1 = a1 * p.scale;
     t.store(p.scores, h0 * p.max_len + j, s0, live);
@@ -155,8 +156,8 @@ constexpr void decode_scores(plgpu::program<32>& t, const DecodeScoresArgsT<P>& 
     t.store(p.block_max, (h0 + 1) * blocks + b, plgpu::max(plgpu::where(live, s1, kScoreFloor)));
 }
 
-// out[h, d] = sum_j softmax_j(scores[h, j]) * v(j, d) over j <= pos, for the group's query heads h: the softmax fused
-// into the weighted sum. Grid: (block of kValueDims dims, KV head); one simdgroup per program.
+// out[h, d] = sum_j softmax_j(scores[h, j]) * v(j, d) over j <= pos, for the pair's query heads h: the softmax fused
+// into the weighted sum. Grid: (block of kValueDims dims, pair); one simdgroup per program.
 // Pass 1: each head's row max, from decode_scores' key-block maxima, which saves re-reading both score rows.
 // Pass 2: e_h = exp(s_h - max_h), and running sums of e_h and of e_h * v_d. Each V tile is loaded once and used by both
 // heads; a scores row is 4 KB at most and stays in cache. Then
@@ -173,15 +174,17 @@ struct DecodeValuesArgsT {
     plgpu::in<precision_t<P>> v;  // [kv_heads * head_dim, max_len]: the V cache, transposed
     plgpu::uniform<int> pos;
     plgpu::uniform<int> max_len;
+    plgpu::uniform<int> pairs_per_kv;
 };
 
 template <int HeadDim, Precision P = Precision::f32>
 constexpr void decode_values(plgpu::program<32>& t, const DecodeValuesArgsT<P>& p) {
-    constexpr int kG = kDecodeGroup, kDims = kValueDims, kT = kValueTile;
-    static_assert(kG == 2, "decode_values spells out a group of 2 query heads");
-    auto g = t.program_id(1);
+    constexpr int kG = kDecodeHeads, kDims = kValueDims, kT = kValueTile;
+    static_assert(kG == 2, "decode_values spells out 2 query heads");
+    auto pair = t.program_id(1);
+    auto kv_row = pair / p.pairs_per_kv * HeadDim;
     auto d0 = t.program_id(0) * kDims;
-    auto row = [&](int head) { return (g * kG + head) * p.max_len; };  // the query head's scores row
+    auto row = [&](int head) { return (pair * kG + head) * p.max_len; };  // the query head's scores row
     auto n = p.pos + 1;
     auto whole = n / kT * kT;
     // A scores tile at positions j, masked (fill) only in the tail.
@@ -193,7 +196,7 @@ constexpr void decode_values(plgpu::program<32>& t, const DecodeValuesArgsT<P>& 
     // instead of a pass over both score rows.
     auto blocks = p.max_len / kScoreKeys, used = (n + kScoreKeys - 1) / kScoreKeys;
     auto block_max = [&](int head, const plgpu::value& b) {
-        return t.load(p.block_max, (g * kG + head) * blocks + b, b < used, kScoreFloor);
+        return t.load(p.block_max, (pair * kG + head) * blocks + b, b < used, kScoreFloor);
     };
     auto rm =
         t.for_range(0, used, kScoreKeys, std::tuple{t.full<kScoreKeys>(kScoreFloor), t.full<kScoreKeys>(kScoreFloor)},
@@ -219,7 +222,7 @@ constexpr void decode_values(plgpu::program<32>& t, const DecodeValuesArgsT<P>& 
         const plgpu::value es[kG] = {e(0), e(1)};
         // Each V tile is loaded once and used by both heads.
         const auto vs = [&]<std::size_t... D>(std::index_sequence<D...>) {
-            auto index = [&](int d) { return (g * HeadDim + d0 + d) * p.max_len + j; };
+            auto index = [&](int d) { return (kv_row + d0 + d) * p.max_len + j; };
             return std::array<plgpu::value, kDims>{
                 from_precision<P>(masked ? t.load(p.v, index(int(D)), in_range, 0.0f) : t.load(p.v, index(int(D))))...};
         }(std::make_index_sequence<kDims>{});
@@ -240,7 +243,7 @@ constexpr void decode_values(plgpu::program<32>& t, const DecodeValuesArgsT<P>& 
 
     const plgpu::value inv[kG] = {1.0f / plgpu::sum(std::get<0>(sums)), 1.0f / plgpu::sum(std::get<1>(sums))};
     [&]<std::size_t... I>(std::index_sequence<I...>) {
-        (t.store(p.out, (g * kG + int(I) / kDims) * HeadDim + d0 + int(I) % kDims,
+        (t.store(p.out, (pair * kG + int(I) / kDims) * HeadDim + d0 + int(I) % kDims,
                  plgpu::sum(std::get<kG + I>(sums)) * inv[I / kDims]),
          ...);
     }(std::make_index_sequence<kG * kDims>{});

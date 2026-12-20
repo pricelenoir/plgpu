@@ -1,13 +1,14 @@
-// The Qwen3 example's file readers, on the CPU. The tokenizer must give the ids Hugging Face's `tokenizers` library
+// The LLM example's file readers, on the CPU. The tokenizer must give the ids Hugging Face's `tokenizers` library
 // gives for the same file: tests/data/tiny_tokenizer.json, whose merges include pairs that the pre-tokenizer must keep
-// apart ("1 2", "o" + space), and the real Qwen3 file if it has been downloaded. Broken tokenizer.json and safetensors
+// apart ("1 2", "o" + space), and the real files if they have been downloaded. Broken tokenizer.json and safetensors
 // files must come back as errors.
 #include "gpu_test.hpp"
-#include "../examples/qwen3/safetensors.hpp"
-#include "../examples/qwen3/tokenizer.hpp"
+#include "../examples/llm/model.hpp"
+#include "../examples/llm/tokenizer.hpp"
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -31,7 +32,7 @@ struct Encoding {
 };
 
 void check_tokenizer(const std::string& path, const std::vector<Encoding>& cases) {
-    auto tok = qwen3::Tokenizer::load(path);
+    auto tok = llm::Tokenizer::load(path);
     if (!tok) return report(false, tok.error());
     for (const auto& [text, want] : cases) {
         const std::vector<int> got = tok->encode(text);
@@ -43,13 +44,13 @@ void check_tokenizer(const std::string& path, const std::vector<Encoding>& cases
 }
 
 std::string temp_file(const std::string& bytes) {
-    const std::string path = (std::filesystem::temp_directory_path() / "plgpu_qwen3_files_test").string();
+    const std::string path = (std::filesystem::temp_directory_path() / "plgpu_llm_files_test").string();
     std::ofstream(path, std::ios::binary) << bytes;
     return path;
 }
 
 void rejects_tokenizer(const std::string& what, const std::string& bytes) {
-    auto tok = qwen3::Tokenizer::load(temp_file(bytes));
+    auto tok = llm::Tokenizer::load(temp_file(bytes));
     report(!tok, "tokenizer, " + what + ": " + (tok ? "accepted" : tok.error()));
 }
 
@@ -60,7 +61,7 @@ std::string tensors(const std::string& header, const std::string& data) {
 }
 
 void rejects_tensors(const std::string& what, const std::string& bytes) {
-    auto st = qwen3::SafeTensors::open(temp_file(bytes));
+    auto st = llm::SafeTensors::open(temp_file(bytes));
     report(!st, "safetensors, " + what + ": " + (st ? "accepted" : st.error()));
 }
 
@@ -77,20 +78,44 @@ int main() {
                      {"été café, café", {276, 116, 276, 32, 99, 97, 277, 44, 32, 99, 97, 277}},
                      {"\r\n \t x..", {13, 10, 32, 9, 32, 120, 280}},
                      {"", {}}});
-    const std::string real = PLGPU_QWEN3_DIR "/tokenizer.json";
-    if (std::filesystem::exists(real)) {
-        check_tokenizer(real, {{"hello  world   ", {14990, 220, 1879, 262}},
-                               {"it's they're don'T", {275, 594, 807, 2299, 1513, 17323}},
-                               {"hello!\n\nhello\n  hello", {14990, 2219, 14990, 198, 220, 23811}},
-                               {"\r\n \t x..", {319, 7018, 856, 496}},
-                               {"<|im_start|>user\nWhat is 123 + 456?<|im_end|>\n",
-                                {151644, 872, 198, 3838, 374, 220, 16, 17, 18, 488, 220, 19, 20, 21, 30, 151645, 198}},
-                               {"def f(x):\n    return x**2  # café",
-                                {750, 282, 2075, 982, 262, 470, 856, 334, 17, 220, 671, 51950}},
-                               {"你好，世界", {108386, 3837, 99489}}});
-    } else {
-        std::println("skip {} isn't there", real);
+    auto check_real = [](const std::string& path, const std::vector<Encoding>& cases) {
+        if (std::filesystem::exists(path)) return check_tokenizer(path, cases);
+        std::println("skip {} isn't there", path);
+    };
+    check_real(PLGPU_MODELS_DIR "/qwen3-0.6b/tokenizer.json",
+               {{"hello  world   ", {14990, 220, 1879, 262}},
+                {"it's they're don'T", {275, 594, 807, 2299, 1513, 17323}},
+                {"hello!\n\nhello\n  hello", {14990, 2219, 14990, 198, 220, 23811}},
+                {"\r\n \t x..", {319, 7018, 856, 496}},
+                {"<|im_start|>user\nWhat is 123 + 456?<|im_end|>\n",
+                 {151644, 872, 198, 3838, 374, 220, 16, 17, 18, 488, 220, 19, 20, 21, 30, 151645, 198}},
+                {"def f(x):\n    return x**2  # café", {750, 282, 2075, 982, 262, 470, 856, 334, 17, 220, 671, 51950}},
+                {"你好，世界", {108386, 3837, 99489}}});
+    // Numbers in pieces of up to 3 digits, and whole pieces that are tokens.
+    check_real(PLGPU_MODELS_DIR "/llama-3.2-1b/tokenizer.json",
+               {{"hello  world   ", {15339, 220, 1917, 262}},
+                {"it's they're don'T", {275, 596, 814, 2351, 1541, 17773}},
+                {"hello!\n\nhello\n  hello", {15339, 2268, 15339, 198, 220, 24748}},
+                {"<|start_header_id|>user<|end_header_id|>\n\nWhat is 123 + 4567?<|eot_id|>",
+                 {128006, 882, 128007, 271, 3923, 374, 220, 4513, 489, 220, 10961, 22, 30, 128009}},
+                {"abc12345def 1", {13997, 4513, 1774, 755, 220, 16}},
+                {"antidisestablishmentarianism", {519, 85342, 34500, 479, 8997, 2191}},
+                {"你好，世界", {57668, 53901, 3922, 102616}}});
+
+    // Llama's rescaled RoPE frequencies, from Hugging Face's transformers: unchanged, blended and 32 times slower
+    // pairs.
+    const auto f = llm::Llama32::rope_frequencies();
+    bool same = f.size() == 32;
+    for (const auto& [i, want] : {std::pair{1, 0.663601279},
+                                  {14, 0.00321144611},
+                                  {15, 0.00129054801},
+                                  {16, 0.000429556705},
+                                  {17, 9.70828623e-05},
+                                  {18, 1.94616387e-05},
+                                  {31, 9.41830649e-08}}) {
+        same = same && std::abs(f[std::size_t(i)] / want - 1) < 1e-6;
     }
+    report(same, "Llama 3.2's RoPE frequencies");
 
     const std::string html = "<!DOCTYPE html><html><body>404: not found</body></html>";
     rejects_tokenizer("an HTML page", html);
@@ -112,10 +137,10 @@ int main() {
     rejects_tensors("end before begin", tensors(R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[4,0]}})", "1234"));
 
     // Two tensors, read back: F32 1.5, and BF16 -2 (0xc000) and 1 (0x3f80).
-    auto st = qwen3::SafeTensors::open(temp_file(tensors(R"({"__metadata__":{"format":"pt"},)"
-                                                         R"("a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
-                                                         R"("b":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]}})",
-                                                         std::string("\0\0\xc0\x3f\0\xc0\x80\x3f", 8))));
+    auto st = llm::SafeTensors::open(temp_file(tensors(R"({"__metadata__":{"format":"pt"},)"
+                                                       R"("a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
+                                                       R"("b":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]}})",
+                                                       std::string("\0\0\xc0\x3f\0\xc0\x80\x3f", 8))));
     report(st && st->read("a", {1}) == std::vector{1.5f} && st->read("b", {2}) == std::vector{-2.0f, 1.0f},
            "safetensors: F32 and BF16 values");
     report(st && !st->read("a", {2}) && !st->read("c", {1}), "safetensors: wrong shape and missing tensor are errors");

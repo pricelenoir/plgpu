@@ -175,7 +175,7 @@ int main() {
         constexpr int kS = 384, kHeads = 16, kHd = 128;  // Qwen3's, for the same prompt
         constexpr int kQueries = k::kCudaPrefill.flash_queries;
         static const auto flash = or_die(
-            dev.load<k::flash_attention_hd128<kQueries, k::kCudaPrefill.flash_keys, k::kCudaPrefill.flash_threads,
+            dev.load<k::flash_attention_block<kQueries, k::kCudaPrefill.flash_keys, kHd, k::kCudaPrefill.flash_threads,
                                               k::Precision::f16, k::Precision::f16>>());
         static const auto half_in = dev.buffer<plgpu::half>(kS * kHeads * kHd);
         static const auto half_out = dev.buffer<plgpu::half>(kS * kHeads * kHd);
