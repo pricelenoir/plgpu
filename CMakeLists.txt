@@ -68,6 +68,8 @@ else()
                  "(run tools/fetch_wgpu_native.sh)")
 endif()
 
+include(cmake/plgpuTuner.cmake)  # plgpu_add_tuner()
+
 # `cmake --install`: the headers and a package config, so another project can find_package(plgpu). Only the targets that
 # mean the same on every machine are exported: WebGPU's points at this checkout's wgpu-native, CUDA's and Linux's OpenCL
 # at this machine's libraries.
@@ -87,6 +89,7 @@ if(PLGPU_INSTALL)
   write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/plgpuConfigVersion.cmake
                                    COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/plgpuConfig.cmake ${CMAKE_CURRENT_BINARY_DIR}/plgpuConfigVersion.cmake
+                cmake/plgpuTuner.cmake
           DESTINATION ${PLGPU_CMAKE_DIR})
 endif()
 
@@ -238,6 +241,7 @@ plgpu_test(block_gpu_test tests/block_gpu_test.cpp ${all_backends})  # a whole t
 plgpu_test(decode_gpu_test tests/decode_gpu_test.cpp ${all_backends})  # decode steps in every weight format
 plgpu_test(token_loop_gpu_test tests/token_loop_gpu_test.cpp ${all_backends})  # sampling on the GPU, several layers
 plgpu_test(qwen3_gpu_test tests/qwen3_gpu_test.cpp ${all_backends})  # Qwen3's layer: head dim 128, QK-norm
+plgpu_test(tune_gpu_test tests/tune_gpu_test.cpp ${all_backends})  # plgpu/tune.hpp
 if(gpu_backends)
   plgpu_test(flash_gpu_test tests/flash_gpu_test.cpp ${gpu_backends})  # 2048 tokens: too slow on the emulator
   plgpu_program(qwen3 examples/qwen3/qwen3.cpp ${gpu_backends})  # generate text with Qwen3-0.6B
@@ -282,6 +286,15 @@ if(APPLE)
   plgpu_program(token_bench bench/token_bench.cpp plgpu_metal)  # the on-GPU token loop
   plgpu_program(opencl_bench bench/webgpu_bench.cpp plgpu_opencl plgpu_metal)
   target_compile_definitions(opencl_bench PRIVATE PLGPU_BENCH_OPENCL)
+endif()
+
+if(APPLE)
+  # The first is the default: kernels/transformer_block.hpp's choice.
+  plgpu_add_tuner(tune_gemm examples/tune_gemm/tune_gemm.cpp
+                  VARIANTS "plgpu_kernels::gemm<64, 64, 16, 256>" "plgpu_kernels::gemm<64, 64, 32, 256>"
+                           "plgpu_kernels::gemm<64, 64, 32, 128>" "plgpu_kernels::gemm<32, 32, 32, 128>"
+                           "plgpu_kernels::gemm<128, 64, 32, 256>" "plgpu_kernels::gemm<128, 128, 16, 512>"
+                  LIBRARIES plgpu_metal)
 endif()
 
 if(APPLE AND TARGET plgpu_webgpu)

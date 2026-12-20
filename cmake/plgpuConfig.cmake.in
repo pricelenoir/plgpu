@@ -9,4 +9,5 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSIO
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/plgpuTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/plgpuTuner.cmake")
 check_required_components(plgpu)

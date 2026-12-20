@@ -68,6 +68,12 @@ consteval const char* kernel_name() {
     return std::define_static_string(detail::readable_name(std::meta::reflect_function(*Kernel)));
 }
 
+// The i-th template argument of a kernel, an int: a block size of gemm<64, 64, 32, 256>, say, for its dispatch grid.
+template <auto Kernel>
+consteval int template_argument(std::size_t i) {
+    return std::meta::extract<int>(std::meta::template_arguments_of(std::meta::reflect_function(*Kernel))[i]);
+}
+
 // Which argument members the kernel actually reads or writes, in member order. An unused buffer may stay unbound
 // at dispatch (gemv<f32> has no scales).
 template <auto Kernel>

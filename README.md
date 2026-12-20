@@ -123,6 +123,25 @@ target_link_libraries(app PRIVATE plgpu::plgpu)  # on macOS, plgpu::metal or plg
 With `add_subdirectory(plgpu)`, link `plgpu_metal`, `plgpu_webgpu`, `plgpu_opencl` or `plgpu_cuda` for a runtime. Without
 CMake, add `include/` to the include path and compile with `-std=c++26 -freflection`.
 
+## Tune a kernel
+
+The fastest block sizes and thread counts differ between GPUs. If a kernel takes them as template parameters, a small
+program can time the versions you list and write the fastest one's name to a header:
+
+```cmake
+plgpu_add_tuner(tune_gemm tune_gemm.cpp
+                VARIANTS "my::gemm<64, 64, 16, 256>" "my::gemm<32, 32, 32, 128>"  # the default first
+                LIBRARIES plgpu::metal)
+```
+
+```sh
+cmake --build build --target tune_gemm
+build/tune_gemm tuned.hpp
+```
+
+Your app includes `tuned.hpp` and loads `tuned::gemm`. [`examples/tune_gemm/`](examples/tune_gemm/tune_gemm.cpp) is a
+complete tuner.
+
 ## Run Qwen3-0.6B
 
 ```sh
