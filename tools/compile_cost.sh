@@ -64,7 +64,7 @@ for kv in "0 none" "1 rope" "2 attention_scores" "3 causal_softmax_256" "4 add" 
   median_seconds "block: $2" -DPLGPU_KERNEL=$1 bench/compile_cost/block_kernels.cpp
 done
 # The fused decode step's kernels.
-for kv in "0 none" "1 msl_gemv_norm_q4" "2 wgsl_gemv_norm_q4" "3 msl_gemv_norm_swiglu_q4" "4 msl_decode_scores" \
+for kv in "0 none" "1 msl_gemv_decode_q4" "2 wgsl_gemv_decode_q4" "3 msl_gemv_swiglu_q4" "4 msl_decode_scores" \
           "5 wgsl_decode_scores" "6 msl_decode_values" "7 wgsl_decode_values" "8 all_6_q4_msl" "9 all_6_q4_wgsl"; do
   set -- $kv
   median_seconds "decode: $2" -DPLGPU_KERNEL=$1 bench/compile_cost/decode_kernels.cpp

@@ -230,7 +230,7 @@ int main() {
         "decode step: d=1024, 16/8 heads x 64, MLP 3072, {:.1f} M weights. Metal GPU time per step, median "
         "[min-max] of 7 interleaved submissions of {} steps",
         kParams / 1e6, kStepsPerSubmission);
-    std::println("7 dispatches, in order: qkv, append, scores, values, o+res, gu, down+silu+res");
+    std::println("9 dispatches, in order: norm, qkv, append, scores, values, o+res, norm, gu+silu, down+res");
     if (std::getenv("PLGPU_LOOP_ONLY") == nullptr) {
         // PLGPU_FORMAT=q4 (an enumerator name) benchmarks one format.
         const char* only = std::getenv("PLGPU_FORMAT");

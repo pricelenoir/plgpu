@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <thread>
 #include <vector>
 
 namespace plgpu_kernels {
@@ -18,10 +20,46 @@ struct HostWeights {
     std::vector<float> scales;  // empty for f32/bf16
 };
 
-// Quantize values (a flat [n, k] matrix) into format F: per 32 consecutive weights of the flat index, one scale and
-// q = round(w / scale). With `peak` the weight of largest magnitude, q8's scale is |peak| / 127. q4's is peak / -8,
-// which may be negative: the peak lands on -8 exactly and all 16 levels are in reach, where |peak| / 7 would never use
-// one of them (on WikiText-2, Qwen3-0.6B's perplexity is 32.4 this way and 36.6 that way; bf16 gives 23.4).
+// q4 for one block of 32 weights: levels in [-8, 7] and the scale to multiply them by. Tries scales from 0.6 to 1.175
+// times peak / -8, `peak` being the weight of largest magnitude: 1 puts the peak on -8 exactly, less clips it so that
+// the other weights get finer steps. For each, the levels are the nearest ones and the scale is then the least-squares
+// one for those levels, sum(q w) / sum(q q), whose squared error is sum(w w) - sum(q w)^2 / sum(q q): keep the
+// smallest.
+inline float quantize_q4_block(const float (&w)[kQuantBlock], int (&levels)[kQuantBlock]) {
+    float peak = 0;
+    for (float x : w)
+        if (std::abs(x) > std::abs(peak)) peak = x;
+    std::ranges::fill(levels, 0);
+    if (peak == 0) return 1.0f;
+    float scale = 1.0f, best = -1.0f;
+    for (int step = 24; step < 48; ++step) {
+        const float inverse = -8.0f / peak * (40.0f / float(step));
+        int q[kQuantBlock], squares = 0;
+        // Eight partial sums: floating-point addition isn't associative, so the compiler won't split one sum itself.
+        constexpr int kLanes = 8;
+        float sums[kLanes] = {};
+        for (int i = 0; i < kQuantBlock; i += kLanes) {
+            for (int l = 0; l < kLanes; ++l) {
+                // + 8.5 and truncate: round to nearest, without a call to round().
+                q[i + l] = int(std::min(15.0f, std::max(0.0f, w[i + l] * inverse + 8.5f))) - 8;
+                sums[l] += float(q[i + l]) * w[i + l];
+            }
+        }
+        for (int x : q) squares += x * x;
+        float dot = 0;
+        for (float x : sums) dot += x;
+        const float explained = dot * dot / float(squares);  // squares > 0: the peak's level isn't 0
+        if (explained > best) {
+            best = explained;
+            scale = dot / float(squares);
+            std::ranges::copy(q, levels);
+        }
+    }
+    return scale;
+}
+
+// Quantize values (a flat [n, k] matrix) into format F: one scale per 32 consecutive weights of the flat index. q8 is
+// round(w / scale) with the largest magnitude at 127; q4 is quantize_q4_block's.
 template <Format F>
 HostWeights<F> quantize_values(const std::vector<float>& src) {
     const std::size_t count = src.size();
@@ -33,25 +71,37 @@ HostWeights<F> quantize_values(const std::vector<float>& src) {
         out.w = src;
     } else if constexpr (F == Format::bf16) {
         for (std::size_t i = 0; i < count; ++i) out.w[i] = plgpu::bf16::from_float(src[i]);
-    } else {
-        constexpr long kMin = F == Format::q8 ? -128 : -8, kMax = F == Format::q8 ? 127 : 7;
+    } else if constexpr (F == Format::q8) {
         for (std::size_t b = 0; b < out.scales.size(); ++b) {
+            const auto block = std::span(src).subspan(b * kBlock, std::min(kBlock, count - b * kBlock));
             float peak = 0;
-            for (std::size_t i = b * kBlock; i < std::min(count, (b + 1) * kBlock); ++i)
-                if (std::abs(src[i]) > std::abs(peak)) peak = src[i];
-            const float scale = peak == 0 ? 1.0f : F == Format::q8 ? std::abs(peak) / 127 : peak / -8;
+            for (float x : block) peak = std::max(peak, std::abs(x));
+            const float scale = peak == 0 ? 1.0f : peak / 127;
             out.scales[b] = scale;
-            for (std::size_t i = b * kBlock; i < std::min(count, (b + 1) * kBlock); ++i) {
-                const int q = static_cast<int>(std::clamp(std::lround(src[i] / scale), kMin, kMax));
-                if constexpr (F == Format::q8) {
-                    out.w[i] = static_cast<std::int8_t>(q);
-                } else {
-                    const auto nibble = static_cast<std::uint8_t>(q + 8);
-                    auto& byte = out.w[i / 2];
-                    byte = static_cast<std::uint8_t>(i % 2 ? (byte & 0x0f) | (nibble << 4) : (byte & 0xf0) | nibble);
+            for (std::size_t i = 0; i < block.size(); ++i)
+                out.w[b * kBlock + i] =
+                    static_cast<std::int8_t>(std::clamp(std::lround(block[i] / scale), -128L, 127L));
+        }
+    } else {
+        auto quantize = [&](std::size_t first, std::size_t last) {
+            for (std::size_t b = first; b < last; ++b) {
+                float block[kBlock] = {};  // a short last block is padded with zeros
+                int levels[kBlock];
+                std::copy_n(src.begin() + std::ptrdiff_t(b * kBlock), std::min(kBlock, count - b * kBlock), block);
+                out.scales[b] = quantize_q4_block(block, levels);
+                for (std::size_t i = b * kBlock; i < std::min(count, (b + 1) * kBlock); ++i) {
+                    // Two weights per byte, the even one in the low half.
+                    out.w[i / 2] |= static_cast<std::uint8_t>((levels[i % kBlock] + 8) << (i % 2 * 4));
                 }
             }
-        }
+        };
+        // A block has 16 bytes and a scale of its own, so threads can take separate ranges of blocks.
+        const std::size_t blocks = out.scales.size();
+        const std::size_t threads = blocks < 4096 ? 1 : std::max(1u, std::thread::hardware_concurrency());
+        std::vector<std::jthread> workers;
+        for (std::size_t t = 1; t < threads; ++t)
+            workers.emplace_back(quantize, blocks * t / threads, blocks * (t + 1) / threads);
+        quantize(0, blocks / threads);
     }
     return out;
 }

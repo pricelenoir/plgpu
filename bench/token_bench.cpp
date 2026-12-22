@@ -37,10 +37,8 @@ int main() {
                 fill_pattern(w->scales);
             }
         }
-        for (const auto* w : {&m.embedding, &m.lm_head}) {
-            fill_pattern(w->w);
-            fill_pattern(w->scales);
-        }
+        fill_pattern(m.embedding.w);
+        fill_pattern(m.embedding.scales);
         auto gpu = [&](auto&& encode) {
             std::vector<double> t;
             for (int r = 0; r < 8; ++r) {

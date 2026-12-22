@@ -4,7 +4,7 @@
 // A prompt of P tokens runs as T = round_up(P, 64) rows; rows P..T-1 repeat the last token. Per layer:
 //   dequant_weights x4: the layer's quantized matrices into f32 or half scratch (half except on WebGPU). Not on CUDA,
 //                      whose GEMMs dequantize while they stage W
-//   xn = rms_norm(x)                       (weight of ones: the norm weight is folded into Wqkv)
+//   xn = rms_norm(x)                       (the layer's input norm)
 //   qkv = xn · Wqkvᵀ                       qkv_normed = qk_norm(qkv)  (shapes with kQkNorm only)
 //   q = rope(q); k = rope(k), row-major and into the transposed K cache; v into the transposed V cache
 //   attn = flash_attention(q, k, v)        h = x + attn · Woᵀ   (half q, k, v except on WebGPU)
@@ -284,12 +284,12 @@ std::expected<PrefillKernels<KernelT, F, S, C>, std::string> load_prefill_kernel
         dev.template load<add>(), dev.template load<swiglu_interleaved<P>>(), dev.template load<copy_row>());
 }
 
-// Activations for up to `rows` padded rows and a vector of ones (f32); flash attention's q, k, v and the weight
+// Activations for up to `rows` padded rows (f32); flash attention's q, k, v and the weight
 // scratch (one layer's four matrices; unused with stored weights) in precision P. v is used only when P is half (f32
 // reads it in place), qkv_normed only with QK-norm.
 template <class FBuffer, class PBuffer>
 struct PrefillBuffers {
-    FBuffer x, y, qkv, qkv_normed, o, h, gu, mlp, ones;
+    FBuffer x, y, qkv, qkv_normed, o, h, gu, mlp;
     PBuffer xn, attn, hn, act;  // the GEMMs' inputs
     PBuffer q, k, v, w_qkv, w_o, w_gu, w_down;
     int rows;
@@ -311,7 +311,6 @@ auto make_prefill_buffers(const Device& dev, int max_prompt) {
                                                      .h = f(r * d),
                                                      .gu = f(r * 2 * S::kInter),
                                                      .mlp = f(r * d),
-                                                     .ones = f(d),
                                                      .xn = w(r * d),
                                                      .attn = w(r * q),
                                                      .hn = w(r * d),
@@ -324,7 +323,6 @@ auto make_prefill_buffers(const Device& dev, int max_prompt) {
                                                      .w_gu = scratch(2 * S::kInter * d),
                                                      .w_down = scratch(d * S::kInter),
                                                      .rows = rows};
-    dev.upload(b.ones, std::vector<float>(d, 1.0f));
     return b;
 }
 
@@ -390,7 +388,7 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
         dequant(L.w_down, b.w_down, kD, S::kInter);
     }
 
-    step(batch.dispatch(k.norm, {.y = b.xn, .x = in, .weight = b.ones, .n = kD, .eps = S::kEps}, n));
+    step(batch.dispatch(k.norm, {.y = b.xn, .x = in, .weight = L.input_norm, .n = kD, .eps = S::kEps}, n));
     gemm(b.qkv, b.xn, L.w_qkv, b.w_qkv, S::kQkv, kD);
     if constexpr (S::kQkNorm) {
         step(batch.dispatch(k.qk,
@@ -420,7 +418,7 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
     step(batch.dispatch(k.flash, fa, Groups{n / Kernels::config.flash_queries, std::size_t(kH), 1}));
     gemm(b.o, b.attn, L.w_o, b.w_o, kD, kQ);
     step(batch.dispatch(k.residual, {.y = b.h, .a = in, .b = b.o}, n * kD));
-    step(batch.dispatch(k.norm, {.y = b.hn, .x = b.h, .weight = b.ones, .n = kD, .eps = S::kEps}, n));
+    step(batch.dispatch(k.norm, {.y = b.hn, .x = b.h, .weight = L.post_norm, .n = kD, .eps = S::kEps}, n));
     gemm(b.gu, b.hn, L.w_gu, b.w_gu, 2 * S::kInter, kD);
     step(batch.dispatch(k.swiglu, {.act = b.act, .gu = b.gu}, n * S::kInter));
     gemm(b.mlp, b.act, L.w_down, b.w_down, kD, S::kInter);

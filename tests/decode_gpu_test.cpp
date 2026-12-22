@@ -68,19 +68,13 @@ Quantized<F> quantize_block(const HostBlock& h) {
         deq = transpose(restore(dequantize(dst, w.size())), out, in);
     };
     auto same = [](std::vector<float> w) { return w; };
-    one(
-        h.w_qkv, S::kModel, S::kQkv, q.qkv, q.dequantized.w_qkv,
-        [&](std::vector<float> w) { return k::fold_norm(std::move(w), h.norm1); }, same);
+    one(h.w_qkv, S::kModel, S::kQkv, q.qkv, q.dequantized.w_qkv, same, same);
     one(h.w_o, S::kHeads * S::kHeadDim, S::kModel, q.o, q.dequantized.w_o, same, same);
     one(
         h.w_gu, S::kModel, 2 * S::kInter, q.gu, q.dequantized.w_gu,
-        [&](std::vector<float> w) {
-            return k::interleave_gate_up(k::fold_norm(std::move(w), h.norm2), kInter, kModel);
-        },
+        [&](const std::vector<float>& w) { return k::interleave_gate_up(w, kInter, kModel); },
         [&](const std::vector<float>& w) { return deinterleave_gate_up(w, kInter, kModel); });
     one(h.w_down, S::kInter, S::kModel, q.down, q.dequantized.w_down, same, same);
-    std::fill(q.dequantized.norm1.begin(), q.dequantized.norm1.end(), 1.0f);  // folded into the weights
-    std::fill(q.dequantized.norm2.begin(), q.dequantized.norm2.end(), 1.0f);
     return q;
 }
 
@@ -107,6 +101,8 @@ bool run_backend(const char* name, const Device& dev, const Quantized<F>& q, con
     weights(b.w_o, q.o);
     weights(b.w_gu, q.gu);
     weights(b.w_down, q.down);
+    dev.upload(b.input_norm, host.norm1);
+    dev.upload(b.post_norm, host.norm2);
     double worst = 0;
     for (int t = 0; t < kSteps; ++t) {
         dev.upload(b.x, std::vector<float>(host.x.begin() + std::size_t(t) * S::kModel,

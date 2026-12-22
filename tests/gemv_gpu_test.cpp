@@ -7,8 +7,8 @@
 // Tolerance: normalized error 1e-5; float accumulation over k terms is ~sqrt(k) * 2^-24 typical.
 //
 // The decode GEMVs (one simdgroup, 2 rows per program) at the same shapes: an odd n leaves the last program a row past
-// the end (clamped loads, masked store), k = 1000 and 2052 take the masked tail. The fused variants (gemv_norm,
-// gemv_residual, gemv_norm_swiglu) are checked against double-precision references, with error scaled by the largest
+// the end (clamped loads, masked store), k = 1000 and 2052 take the masked tail. The fused variants
+// (gemv_residual, gemv_swiglu) are checked against double-precision references, with error scaled by the largest
 // reference magnitude.
 #include "gemv_harness.hpp"
 #include "gpu_test.hpp"
@@ -86,10 +86,9 @@ bool check_decode(const mr::Device& dev) {
     namespace k = plgpu_kernels;
     constexpr const char* kName = plgpu::kernel_name<k::gemv_decode<F>>();
     auto plain = dev.load<k::gemv_decode<F>>();
-    auto norm = dev.load<k::gemv_norm<F>>();
     auto residual = dev.load<k::gemv_residual<F>>();
-    auto swiglu = dev.load<k::gemv_norm_swiglu<F>>();
-    if (!plain || !norm || !residual || !swiglu) {
+    auto swiglu = dev.load<k::gemv_swiglu<F>>();
+    if (!plain || !residual || !swiglu) {
         std::println("FAIL {} decode kernels: load failed", kName);
         return false;
     }
@@ -107,10 +106,6 @@ bool check_decode(const mr::Device& dev) {
         fill_uniform(res.span(), -1.0f, 1.0f, kk + 2);
         auto y = dev.buffer<float>(n);
         const auto dots = ref_dots(wts.dequantized, x.span(), n, kk);
-        double sumsq = 0;
-        for (float v : x.span()) sumsq += double(v) * v;
-        constexpr float kEps = 1e-6f;
-        const double rstd = 1.0 / std::sqrt(sumsq / kk + kEps);
         auto bind_scales = [&](auto& args) { plgpu_kernels::bind_scales<F>(args, wts.scales); };
         auto run = [&](const auto& kernel, const auto& args, std::size_t programs) {
             if (auto t = dev.dispatch(kernel, args, programs); !t) {
@@ -124,13 +119,7 @@ bool check_decode(const mr::Device& dev) {
         run(*plain, a, k::decode_programs<F>(n));
         report(kName, n, kk, max_scaled_error(y.span(), dots));
 
-        k::GemvNormArgs<F> an{.y = y, .x = x, .w = wts.w, .scales = {}, .n = n, .k = kk, .eps = kEps};
-        bind_scales(an);
-        run(*norm, an, k::decode_programs<F>(n));
         std::vector<double> ref(n);
-        for (int r = 0; r < n; ++r) ref[r] = rstd * dots[r];
-        report("  gemv_norm", n, kk, max_scaled_error(y.span(), ref));
-
         k::GemvResidualArgs<F> ar{.y = y, .x = x, .residual = res, .w = wts.w, .scales = {}, .n = n, .k = kk};
         bind_scales(ar);
         run(*residual, ar, k::decode_programs<F>(n));
@@ -138,13 +127,13 @@ bool check_decode(const mr::Device& dev) {
         report("  gemv_residual", n, kk, max_scaled_error(y.span(), ref));
 
         if (n % 2 == 0) {  // gate/up pairs: rows 2i and 2i + 1
-            run(*swiglu, an, std::size_t(n / 2));
+            run(*swiglu, a, std::size_t(n / 2));
             std::vector<double> act(n / 2);
             for (int i = 0; i < n / 2; ++i) {
-                const double gate = rstd * dots[2 * i], up = rstd * dots[2 * i + 1];
+                const double gate = dots[2 * i], up = dots[2 * i + 1];
                 act[i] = gate / (1.0 + std::exp(-gate)) * up;
             }
-            report("  gemv_norm_swiglu", n, kk, max_scaled_error(y.span(), act));
+            report("  gemv_swiglu", n, kk, max_scaled_error(y.span(), act));
         }
     }
     return ok;

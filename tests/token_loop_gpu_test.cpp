@@ -55,13 +55,15 @@ bool run(const char* name, const Device& dev) {
         set(l.w_o, random_q4(std::size_t(S::kModel) * S::kHeads * S::kHeadDim, 0.05f, seed++));
         set(l.w_gu, random_q4(std::size_t(2) * S::kInter * S::kModel, 0.05f, seed++));
         set(l.w_down, random_q4(std::size_t(S::kModel) * S::kInter, 0.05f, seed++));
+        dev.upload(l.input_norm, random_floats(S::kModel, 0.5f, 1.5f, seed++));
+        dev.upload(l.post_norm, random_floats(S::kModel, 0.5f, 1.5f, seed++));
         dev.upload(l.cos_table, rope.cos);
         dev.upload(l.sin_table, rope.sin);
     }
     const HostWeights<F> emb = random_q4(std::size_t(kVocab) * S::kModel, 1.0f, 100);
     const std::vector<float> emb_values = dequantize(emb, std::size_t(kVocab) * S::kModel);
     set(m.embedding, emb);
-    set(m.lm_head, random_q4(std::size_t(kVocab) * S::kModel, 0.05f, 101));
+    dev.upload(m.final_norm, random_floats(S::kModel, 0.5f, 1.5f, 101));
 
     bool ok = true;
     // embed: bit-exact against the CPU dequantization of row 7.

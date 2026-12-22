@@ -160,7 +160,7 @@ there.
 
 | Option | Values |
 |---|---|
-| `--format` | `q4`, `q8` (default) or `bf16`: smaller and faster to more accurate. `q4` is noticeably less accurate. |
+| `--format` | `q4`, `q8` (default) or `bf16`: smaller and faster to more accurate. |
 | `--backend` | `metal`, `cuda`, `webgpu` or `opencl`. The default is the first one in your build. |
 
 ## License

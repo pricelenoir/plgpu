@@ -14,10 +14,13 @@
 #include <format>
 #include <fstream>
 #include <print>
+#include <random>
 #include <string>
 #include <vector>
 
 namespace {
+
+namespace k = plgpu_kernels;
 
 bool ok = true;
 
@@ -116,6 +119,41 @@ int main() {
         same = same && std::abs(f[std::size_t(i)] / want - 1) < 1e-6;
     }
     report(same, "Llama 3.2's RoPE frequencies");
+
+    // q4 blocks: never further from the weights than the plain scale (largest magnitude at -8), and far closer when one
+    // weight stands out.
+    std::mt19937 rng(3);
+    std::normal_distribution<float> normal;
+    double ours = 0, plain = 0;
+    bool never_worse = true;
+    for (int trial = 0; trial < 1000; ++trial) {
+        float w[k::kQuantBlock], peak = 0;
+        int levels[k::kQuantBlock];
+        for (float& x : w) x = normal(rng) * (trial % 2 ? 0.01f : 1.0f);
+        if (trial % 3 == 0) w[trial % k::kQuantBlock] *= 5;
+        for (float x : w) peak = std::abs(x) > std::abs(peak) ? x : peak;
+        const float scale = k::quantize_q4_block(w, levels);
+        double a = 0, b = 0;
+        for (int i = 0; i < k::kQuantBlock; ++i) {
+            if (levels[i] < -8 || levels[i] > 7) never_worse = false;
+            a += std::pow(double(w[i]) - double(scale) * levels[i], 2);
+            b += std::pow(
+                double(w[i]) - double(peak) / -8 * std::clamp(std::round(double(w[i]) / peak * -8), -8.0, 7.0), 2);
+        }
+        never_worse = never_worse && a <= b * (1 + 1e-5);
+        ours += a / (peak * peak), plain += b / (peak * peak);
+    }
+    report(never_worse && ours < 0.9 * plain,
+           std::format("q4 blocks: {:.2f} of the plain scale's squared error", ours / plain));
+    const std::vector<float> odd{0.0f, 1.0f, -2.0f, 0.5f, 0.25f};
+    const auto packed = k::quantize_values<k::Format::q4>(odd);
+    bool close =
+        k::quantize_values<k::Format::q4>(std::vector<float>(40, 0.0f)).w == std::vector<unsigned char>(20, 0x88);
+    for (std::size_t i = 0; i < odd.size(); ++i) {
+        const int level = (packed.w[i / 2] >> (i % 2 * 4) & 15) - 8;
+        close = close && std::abs(float(level) * packed.scales[0] - odd[i]) < 0.15f;
+    }
+    report(close, "q4: zeros, and a last block of 5 weights");
 
     const std::string html = "<!DOCTYPE html><html><body>404: not found</body></html>";
     rejects_tokenizer("an HTML page", html);

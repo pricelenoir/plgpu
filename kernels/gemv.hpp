@@ -170,7 +170,7 @@ template <Format F>
 inline constexpr int kDecodeRows = 2;
 
 // q4 sweeps 512 columns per step (16 weights per thread, two 8-wide loads per row) and reduces each row's products to a
-// scalar every step, so the loop carries R + 1 floats instead of R + 1 tiles: wide per-thread arrays are slow to
+// scalar every step, so the loop carries R floats instead of R tiles: wide per-thread arrays are slow to
 // carry across a loop.
 template <Format F>
 inline constexpr bool kScalarCarries = F == Format::q4;
@@ -187,16 +187,13 @@ constexpr plgpu::value row_sum(const plgpu::value& acc) {
     }
 }
 
-// The core: R rows' dot products of W with an input tile x(col), plus (SumSquares) a sum of squares over the row,
-// returned as a tuple of carries (reduce each with row_sum<F>). `input(t, col, ok)` returns the x tile at columns col
-// (SumSquares: a std::pair of the x tile and the tile to square); with ok (a mask), columns past k must read nothing
-// and give 0. Rows past n are clamped to n - 1 for loading, so a partial last program stays in bounds; the caller masks
-// its stores (store_rows).
-// The loop structure is gemv_rows': whole tiles first, unmasked, then at most one masked tile for a ragged k.
-template <Format F, int R, bool SumSquares, class Args, class Input>
-constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p, Input&& input) {
+// The core: R rows' dot products of W with x, returned as a tuple of carries (reduce each with row_sum<F>). Rows past n
+// are clamped to n - 1 for loading, so a partial last program stays in bounds; the caller masks its stores
+// (store_rows). The loop structure is gemv_rows': whole tiles first, unmasked, then at most one masked tile for a
+// ragged k.
+template <Format F, int R, class Args>
+constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p) {
     constexpr int kB = kDecodeTile<F>;
-    constexpr int kCarries = R + (SumSquares ? 1 : 0);
     auto row0 = t.program_id() * R;
     // Every carry starts at zero; the comma expression just repeats the call once per index.
     auto init = [&]<std::size_t... I>(std::index_sequence<I...>) {
@@ -205,7 +202,7 @@ constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p, Input&& 
         } else {
             return std::tuple{((void)I, t.template zeros<float, kB>())...};
         }
-    }(std::make_index_sequence<kCarries>{});
+    }(std::make_index_sequence<R>{});
     // A step's contribution to a carry: the tile itself, or (scalar carries) its sum.
     auto add = [](const plgpu::value& acc, const plgpu::value& tile) {
         if constexpr (kScalarCarries<F>) {
@@ -214,30 +211,19 @@ constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p, Input&& 
             return acc + tile;
         }
     };
-    // One tile step: carry I < R is row I's accumulator, carry R (if SumSquares) is the running sum of squares.
+    // One tile step: carry I is row I's accumulator.
     auto step = [&](const plgpu::value& off, bool masked, const auto& accs) {
         auto col = off + t.template arange<kB>();
         auto in_row = col < p.k;
         const plgpu::value* ok = masked ? &in_row : nullptr;
-        // SumSquares: input gives {the dot products' input, the tile whose squares are summed}; else just the former.
-        auto in = input(t, col, ok);
-        auto x = [&] {
-            if constexpr (SumSquares)
-                return in.first;
-            else
-                return in;
-        }();
+        auto x = load_where(t, p.x, col, ok, 0.0f);
         return [&]<std::size_t... I>(std::index_sequence<I...>) {
             auto next = [&]<std::size_t J>(std::integral_constant<std::size_t, J>) {
-                if constexpr (J < R) {
-                    auto base = plgpu::min(row0 + int(J), p.n - 1) * p.k;
-                    return add(std::get<J>(accs), dequant<F>(t, p, base + col, ok) * x);
-                } else {
-                    return add(std::get<J>(accs), in.second * in.second);
-                }
+                auto base = plgpu::min(row0 + int(J), p.n - 1) * p.k;
+                return add(std::get<J>(accs), dequant<F>(t, p, base + col, ok) * x);
             };
             return std::tuple{next(std::integral_constant<std::size_t, I>{})...};
-        }(std::make_index_sequence<kCarries>{});
+        }(std::make_index_sequence<R>{});
     };
     auto whole = p.k / kB * kB;
     auto accs =
@@ -255,19 +241,6 @@ constexpr void store_rows(plgpu::program<32, 8>& t, const Args& p, const Accs& a
     }(std::make_index_sequence<R>{});
 }
 
-// gemv_multi_rows' input: the x tile. With SumSquares, the tile to square is the same one.
-template <bool SumSquares, class Args>
-constexpr auto x_input(const Args& p) {
-    return [&p](auto& t, const plgpu::value& col, const plgpu::value* ok) {
-        auto x = load_where(t, p.x, col, ok, 0.0f);
-        if constexpr (SumSquares) {
-            return std::pair{x, x};
-        } else {
-            return x;
-        }
-    };
-}
-
 // Programs to dispatch for n output rows.
 template <Format F>
 constexpr std::size_t decode_programs(int n) {
@@ -278,48 +251,19 @@ constexpr std::size_t decode_programs(int n) {
 template <Format F>
 constexpr void gemv_decode(plgpu::program<32, 8>& t, const GemvArgs<F>& p) {
     constexpr int R = kDecodeRows<F>;
-    store_rows<F, R>(t, p, gemv_multi_rows<F, R, false>(t, p, x_input<false>(p)),
-                     [](int, const plgpu::value& dot) { return dot; });
+    store_rows<F, R>(t, p, gemv_multi_rows<F, R>(t, p), [](int, const plgpu::value& dot) { return dot; });
 }
 
-// y = W' rmsnorm(x), with the RMSNorm weight g folded into W's columns at load time: W' = W diag(g) (fold_norm in
-// decode_block.hpp). rstd = rsqrt(mean x^2 + eps) is one number per vector, so W (x * rstd * g) = rstd * (W' x): each
-// program sums x^2 in the same sweep that loads x for its dot products (one FMA per element on a tile it already
-// holds) and scales its results at the end. No normalization dispatch, no normalized buffer.
-// Why fold g rather than multiply by it in the kernel: every program would recompute x * g, in a latency-bound GEMV's
-// dependency chain, which costs more than a separate rms_norm dispatch.
-template <Format F>
-struct GemvNormArgs {
-    plgpu::out<float> y;        // [n]
-    plgpu::in<float> x;         // [k], not yet normalized
-    plgpu::in<storage_t<F>> w;  // [n, k] values of W' = W diag(g), as GemvArgs
-    plgpu::in<float> scales;    // q8/q4 only
-    plgpu::uniform<int> n;
-    plgpu::uniform<int> k;
-    plgpu::uniform<float> eps;
-};
-
-template <Format F>
-constexpr void gemv_norm(plgpu::program<32, 8>& t, const GemvNormArgs<F>& p) {
-    constexpr int R = kDecodeRows<F>;
-    auto accs = gemv_multi_rows<F, R, true>(t, p, x_input<true>(p));
-    auto rstd = plgpu::rsqrt(row_sum<F>(std::get<R>(accs)) / p.k + p.eps);
-    store_rows<F, R>(t, p, accs, [&](int, const plgpu::value& dot) { return rstd * dot; });
-}
-
-// act[i] = silu(gate_i) * up_i with [gate_i; up_i] = W' rmsnorm(x): the MLP's first half in one dispatch. W's rows are
+// act[i] = silu(gate_i) * up_i with [gate_i; up_i] = W x: the MLP's first half in one dispatch. W's rows are
 // interleaved at load time (interleave_gate_up in decode_block.hpp), gate row i at row 2i and up row i at 2i + 1, so
 // one 2-row program computes exactly one (gate, up) pair and applies SwiGLU in its store. Nothing is recomputed per
 // program, unlike computing silu_mul in the *next* GEMV's input (every down-projection program would redo all 3072
 // silus). n = rows of W = 2 * outputs.
 template <Format F>
-constexpr void gemv_norm_swiglu(plgpu::program<32, 8>& t, const GemvNormArgs<F>& p) {
-    static_assert(kDecodeRows<F> == 2, "gemv_norm_swiglu pairs a gate row with its up row: 2 rows per program");
-    auto accs = gemv_multi_rows<F, 2, true>(t, p, x_input<true>(p));
-    auto rstd = plgpu::rsqrt(row_sum<F>(std::get<2>(accs)) / p.k + p.eps);
-    auto gate = rstd * row_sum<F>(std::get<0>(accs));
-    auto up = rstd * row_sum<F>(std::get<1>(accs));
-    t.store(p.y, t.program_id(), silu(gate) * up);
+constexpr void gemv_swiglu(plgpu::program<32, 8>& t, const GemvArgs<F>& p) {
+    static_assert(kDecodeRows<F> == 2, "gemv_swiglu pairs a gate row with its up row: 2 rows per program");
+    auto accs = gemv_multi_rows<F, 2>(t, p);
+    t.store(p.y, t.program_id(), silu(row_sum<F>(std::get<0>(accs))) * row_sum<F>(std::get<1>(accs)));
 }
 
 // y = residual + W x: the residual connection fused into the GEMV's store (a scalar load per output row).
@@ -338,7 +282,7 @@ template <Format F>
 constexpr void gemv_residual(plgpu::program<32, 8>& t, const GemvResidualArgs<F>& p) {
     constexpr int R = kDecodeRows<F>;
     auto row0 = t.program_id() * R;
-    store_rows<F, R>(t, p, gemv_multi_rows<F, R, false>(t, p, x_input<false>(p)), [&](int r, const plgpu::value& dot) {
+    store_rows<F, R>(t, p, gemv_multi_rows<F, R>(t, p), [&](int r, const plgpu::value& dot) {
         return t.load(p.residual, plgpu::min(row0 + r, p.n - 1)) + dot;
     });
 }

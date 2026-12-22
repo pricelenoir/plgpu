@@ -1,20 +1,23 @@
-// One decode step of the transformer block, in 7 dispatches: the new token's x -> y, appending its k and v to the KV
+// One decode step of the transformer block, in 9 dispatches: the new token's x -> y, appending its k and v to the KV
 // cache. The four projections read [out, in] weights in format F. The KV caches are transposed (dimension-major;
 // decode.hpp). Written once, as a template over the runtime (like transformer_block.hpp) and over the model's shape
 // (BlockShape, or a real model's).
 //
-//   1  qkv  = Wqkv rmsnorm(x)                 gemv_norm         (RMSNorm fused into the GEMV)
+//   0  xn   = rmsnorm(x)                      rms_norm
+//   1  qkv  = Wqkv xn                         gemv_decode
 //   1b qkv  = qk_norm(qkv)                    qk_norm           (shapes with kQkNorm only: per-head RMSNorm of q, k)
 //   2  k_cache[pos], v_cache[pos] = rope(k), v decode_append
 //   3  s    = rope(q) K^T / sqrt(d)           decode_scores     (q's RoPE fused in)
 //   4  attn = softmax(s) V                    decode_values     (softmax fused in)
 //   5  h    = x + Wo attn                     gemv_residual     (residual add fused in)
-//   6  act  = silu_mul(Wgu rmsnorm(h))        gemv_norm_swiglu  (RMSNorm and SwiGLU fused in)
-//   7  y    = h + Wdown act                   gemv_residual
+//   6  xn   = rmsnorm(h)                      rms_norm
+//   7  act  = silu_mul(Wgu xn)                gemv_swiglu       (SwiGLU fused in)
+//   8  y    = h + Wdown act                   gemv_residual
 //
-// Two of the fusions need the weights prepared once at load time (prepare_decode_weights): each RMSNorm weight is
-// folded into the columns of the projection after it, and Wgu's gate and up rows are interleaved. Both are exact
-// rewrites of the same math.
+// The norms are dispatches of their own: inside a GEMV, each of its hundreds of programs would normalize x again. Nor
+// are their weights folded into the columns of Wqkv and Wgu, where they'd be free: a few of a real model's norm weights
+// are far larger than the rest, and in a quantized matrix each would set the scale of its whole block of 32. Step 7
+// needs Wgu's gate and up rows interleaved, once at load time (interleave_gate_up).
 #pragma once
 
 #include "decode.hpp"
@@ -39,36 +42,29 @@ namespace plgpu_kernels {
 template <template <auto> class KernelT, Format F, class S = BlockShape, Precision KV = Precision::f32>
 struct DecodeKernels {
     using shape = S;
-    KernelT<gemv_norm<F>> norm_gemv;
+    KernelT<rms_norm> norm;
+    KernelT<gemv_decode<F>> gemv;
     KernelT<decode_append<S::kHeadDim, KV>> append;
     KernelT<decode_scores<S::kHeadDim, KV>> scores;
     KernelT<decode_values<S::kHeadDim, KV>> values;
     KernelT<gemv_residual<F>> residual_gemv;
-    KernelT<gemv_norm_swiglu<F>> swiglu_gemv;
+    KernelT<gemv_swiglu<F>> swiglu_gemv;
     [[no_unique_address]] std::conditional_t<S::kQkNorm, KernelT<qk_norm<S::kHeadDim>>, NoKernel> qk;
 };
 
 template <template <auto> class KernelT, Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
 std::expected<DecodeKernels<KernelT, F, S, KV>, std::string> load_decode_kernels(const Device& dev) {
     return gather<DecodeKernels<KernelT, F, S, KV>>(
-        dev.template load<gemv_norm<F>>(), dev.template load<decode_append<S::kHeadDim, KV>>(),
-        dev.template load<decode_scores<S::kHeadDim, KV>>(), dev.template load<decode_values<S::kHeadDim, KV>>(),
-        dev.template load<gemv_residual<F>>(), dev.template load<gemv_norm_swiglu<F>>(),
-        load_if<S::kQkNorm, qk_norm<S::kHeadDim>>(dev));
+        dev.template load<rms_norm>(), dev.template load<gemv_decode<F>>(),
+        dev.template load<decode_append<S::kHeadDim, KV>>(), dev.template load<decode_scores<S::kHeadDim, KV>>(),
+        dev.template load<decode_values<S::kHeadDim, KV>>(), dev.template load<gemv_residual<F>>(),
+        dev.template load<gemv_swiglu<F>>(), load_if<S::kQkNorm, qk_norm<S::kHeadDim>>(dev));
 }
 
 // ---- Load-time weight preparation (host side) -------------------------------------------------------------------
 // Matrices are [out, in], row-major (row o holds output o's weights). Applied once, before quantization.
 
-// W' = W diag(g): fold an RMSNorm weight g into the columns of the projection that consumes the normalized vector.
-// Then W (rmsnorm(x) * g) = W' rmsnorm_without_weight(x), which gemv_norm computes.
-inline std::vector<float> fold_norm(std::vector<float> w, std::span<const float> g) {
-    const std::size_t in = g.size();
-    for (std::size_t i = 0; i < w.size(); ++i) w[i] *= g[i % in];
-    return w;
-}
-
-// [gate rows 0..I-1; up rows 0..I-1] -> gate 0, up 0, gate 1, up 1, ...: gemv_norm_swiglu's row pairing.
+// [gate rows 0..I-1; up rows 0..I-1] -> gate 0, up 0, gate 1, up 1, ...: gemv_swiglu's row pairing.
 inline std::vector<float> interleave_gate_up(const std::vector<float>& w, std::size_t inter, std::size_t in) {
     std::vector<float> out(w.size());
     for (std::size_t r = 0; r < inter; ++r) {
@@ -95,13 +91,13 @@ auto make_decode_weights(const Device& dev, std::size_t out, std::size_t in) {
 
 template <class FBuffer, class WBuffer, class CBuffer = FBuffer>
 struct DecodeBuffers {
-    FBuffer x, qkv;
+    FBuffer x, xn, qkv;                          // xn: x or h after its RMSNorm
     CBuffer k_cache, v_cache;                    // precision KV (DecodeKernels)
     FBuffer scores, block_max, attn, h, act, y;  // block_max: decode_scores' key-block maxima
     FBuffer cos_table, sin_table;
-    FBuffer qkv_normed, q_norm, k_norm;  // QK-norm shapes only (1 element otherwise)
-    // Prepared at load time: w_qkv and w_gu have their RMSNorm weights folded in, w_gu's rows are interleaved.
-    DecodeWeights<WBuffer, FBuffer> w_qkv, w_o, w_gu, w_down;
+    FBuffer qkv_normed, q_norm, k_norm;                        // QK-norm shapes only (1 element otherwise)
+    DecodeWeights<WBuffer, FBuffer> w_qkv, w_o, w_gu, w_down;  // w_gu's rows are interleaved
+    FBuffer input_norm, post_norm;                             // the RMSNorm weights before w_qkv and w_gu
 };
 
 template <Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
@@ -111,6 +107,7 @@ auto make_decode_buffers(const Device& dev) {
     auto w = [&](std::size_t out, std::size_t in) { return make_decode_weights<F>(dev, out, in); };
     constexpr std::size_t kL = kDecodeMaxLen, kKv = S::kKvHeads * S::kHeadDim;
     return DecodeBuffers<decltype(f(1)), decltype(dev.template buffer<storage_t<F>>(1)), decltype(cache(1))>{
+        f(S::kModel),
         f(S::kModel),
         f(S::kQkv),
         cache(kL * kKv),
@@ -129,7 +126,9 @@ auto make_decode_buffers(const Device& dev) {
         w(S::kQkv, S::kModel),
         w(S::kModel, S::kHeads * S::kHeadDim),
         w(2 * S::kInter, S::kModel),
-        w(S::kModel, S::kInter)};
+        w(S::kModel, S::kInter),
+        f(S::kModel),
+        f(S::kModel)};
 }
 
 // Encode one decode step at position `pos` (0-based: the cache holds positions 0 .. pos-1 before this step), reading
@@ -147,8 +146,11 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
     auto step = [&](std::expected<void, std::string> e) {
         if (r && !e) r = std::move(e);
     };
-    auto norm_args = [&](const auto& w, const auto& in, const auto& out, int n_out, int n_in) {
-        GemvNormArgs<F> args{.y = out, .x = in, .w = w.w, .scales = {}, .n = n_out, .k = n_in, .eps = S::kEps};
+    auto norm = [&](const auto& in, const auto& weight) {
+        step(batch.dispatch(k.norm, {.y = b.xn, .x = in, .weight = weight, .n = kD, .eps = S::kEps}, std::size_t(1)));
+    };
+    auto gemv_args = [&](const auto& w, const auto& out, int n_out) {
+        GemvArgs<F> args{.y = out, .x = b.xn, .w = w.w, .scales = {}, .n = n_out, .k = kD};
         bind_scales<F>(args, w.scales);
         return args;
     };
@@ -158,7 +160,8 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
         step(batch.dispatch(k.residual_gemv, args, decode_programs<F>(n_out)));
     };
 
-    step(batch.dispatch(k.norm_gemv, norm_args(b.w_qkv, x, b.qkv, S::kQkv, kD), decode_programs<F>(S::kQkv)));
+    norm(x, b.input_norm);
+    step(batch.dispatch(k.gemv, gemv_args(b.w_qkv, b.qkv, S::kQkv), decode_programs<F>(S::kQkv)));
     if constexpr (S::kQkNorm) {
         step(batch.dispatch(k.qk,
                             {.y = b.qkv_normed,
@@ -206,7 +209,8 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                         Groups{std::size_t(kHd / kValueDims), std::size_t(kPairs), 1}));
     residual(b.w_o, b.attn, x, b.h, kD, kQ);
     // One program per (gate, up) row pair: S::kInter programs, each writing one act element.
-    step(batch.dispatch(k.swiglu_gemv, norm_args(b.w_gu, b.h, b.act, 2 * S::kInter, kD), std::size_t(S::kInter)));
+    norm(b.h, b.post_norm);
+    step(batch.dispatch(k.swiglu_gemv, gemv_args(b.w_gu, b.act, 2 * S::kInter), std::size_t(S::kInter)));
     residual(b.w_down, b.act, b.h, y, kD, S::kInter);
     return r;
 }
@@ -278,7 +282,7 @@ std::expected<void, std::string> decode_loop(const Device& dev, const Kernels& k
 template <template <auto> class KernelT, Format F, class S = BlockShape, Precision KV = Precision::f32>
 struct TokenKernels {
     using shape = S;
-    DecodeKernels<KernelT, F, S, KV> layer;  // its norm_gemv also runs the lm_head (final RMSNorm folded into W_lm)
+    DecodeKernels<KernelT, F, S, KV> layer;  // its norm and gemv also run the lm_head
     KernelT<embed<F>> embed_row;
     KernelT<argmax_blocks> pick_blocks;
     KernelT<argmax> pick;
@@ -291,15 +295,16 @@ std::expected<TokenKernels<KernelT, F, S, KV>, std::string> load_token_kernels(c
                                                    dev.template load<argmax>());
 }
 
-// A whole decoder on the GPU: per-layer weights and KV caches, the embedding table and lm_head ([vocab, d] in format
-// F; the final RMSNorm weight folded into lm_head's columns), the logits, and the token ids (tokens[0] is the
-// prompt's last token, tokens[t + 1] the t-th generated one).
+// A whole decoder on the GPU: per-layer weights and KV caches, the embedding table ([vocab, d] in format F),
+// which is also the lm_head, the logits, and the token ids (tokens[0] is the prompt's last token, tokens[t + 1] the
+// t-th generated one).
 template <class FBuffer, class WBuffer, class IBuffer, class CBuffer = FBuffer>
 struct DecodeModel {
     std::vector<DecodeBuffers<FBuffer, WBuffer, CBuffer>> layers;
-    FBuffer x, y, logits;
+    FBuffer x, y, xn, logits;
     FBuffer block_best, block_index;  // argmax_blocks -> argmax
-    DecodeWeights<WBuffer, FBuffer> embedding, lm_head;
+    DecodeWeights<WBuffer, FBuffer> embedding;
+    FBuffer final_norm;  // the RMSNorm weight before the lm_head
     IBuffer tokens;
     int vocab;
 };
@@ -315,11 +320,12 @@ auto make_decode_model(const Device& dev, int layers, int vocab, int max_tokens)
         std::move(ls),
         f(S::kModel),
         f(S::kModel),
+        f(S::kModel),
         f(std::size_t(vocab)),
         f(kArgmaxMaxBlocks),
         f(kArgmaxMaxBlocks),
         make_decode_weights<F>(dev, std::size_t(vocab), S::kModel),
-        make_decode_weights<F>(dev, std::size_t(vocab), S::kModel),
+        f(S::kModel),
         dev.template buffer<int>(std::size_t(max_tokens) + 1),
         vocab};
 }
@@ -336,10 +342,14 @@ std::expected<void, std::string> encode_embed(Batch& batch, const Kernels& k, co
 template <Format F, class Batch, class Kernels, class Model, class FBuffer>
 std::expected<void, std::string> encode_lm_head(Batch& batch, const Kernels& k, const Model& m, const FBuffer& x) {
     using S = typename Kernels::shape;
-    GemvNormArgs<F> head{
-        .y = m.logits, .x = x, .w = m.lm_head.w, .scales = {}, .n = m.vocab, .k = S::kModel, .eps = S::kEps};
-    bind_scales<F>(head, m.lm_head.scales);
-    return batch.dispatch(k.layer.norm_gemv, head, decode_programs<F>(m.vocab));
+    if (auto r = batch.dispatch(
+            k.layer.norm, {.y = m.xn, .x = x, .weight = m.final_norm, .n = S::kModel, .eps = S::kEps}, std::size_t(1));
+        !r) {
+        return r;
+    }
+    GemvArgs<F> head{.y = m.logits, .x = m.xn, .w = m.embedding.w, .scales = {}, .n = m.vocab, .k = S::kModel};
+    bind_scales<F>(head, m.embedding.scales);
+    return batch.dispatch(k.layer.gemv, head, decode_programs<F>(m.vocab));
 }
 
 // tokens[t + 1] = argmax(logits[0 .. vocab)): argmax_blocks, then argmax over the per-block results.
@@ -359,8 +369,8 @@ std::expected<void, std::string> encode_argmax(Batch& batch, const Kernels& k, c
 }
 
 // Encode token t at cache position `pos`: embed tokens[t], run every layer (x/y ping-pong), the lm_head, and argmax
-// into tokens[t + 1]. 4 + 7 * layers dispatches (8 with QK-norm), nothing read back. With sample = false (a prompt
-// token, whose successor is already in `tokens`), only the layers run: they fill the KV caches.
+// into tokens[t + 1]. 5 + 9 * layers dispatches (10 with QK-norm), nothing read back. With sample = false (a
+// prompt token, whose successor is already in `tokens`), only the layers run: they fill the KV caches.
 template <Format F, class Batch, class Kernels, class Model>
 std::expected<void, std::string> encode_token(Batch& batch, const Kernels& k, const Model& m, int t, int pos,
                                               bool sample = true) {

@@ -110,16 +110,16 @@ void upload_matrix(const Device& dev, const Weights& dst, const std::vector<floa
     if constexpr (k::kQuantized<F>) dev.upload(dst.scales, q.scales);
 }
 
-// Prepare one layer for the decode step (decode_block.hpp) and upload it: Wq, Wk, Wv stacked into Wqkv with the input
-// RMSNorm folded into its columns; gate and up stacked, the post-attention norm folded in, rows interleaved.
+// Prepare one layer for the decode step (decode_block.hpp) and upload it: Wq, Wk, Wv stacked into Wqkv; gate and up
+// stacked, rows interleaved.
 template <class S, k::Format F, class Device, class Buffers>
 void upload_layer(const Device& dev, const Buffers& b, const LayerWeights& l, const k::RopeTables& rope) {
-    upload_matrix<F>(dev, b.w_qkv, k::fold_norm(concat({&l.wq, &l.wk, &l.wv}), l.input_norm));
+    upload_matrix<F>(dev, b.w_qkv, concat({&l.wq, &l.wk, &l.wv}));
     upload_matrix<F>(dev, b.w_o, l.wo);
-    upload_matrix<F>(
-        dev, b.w_gu,
-        k::interleave_gate_up(k::fold_norm(concat({&l.w_gate, &l.w_up}), l.post_norm), S::kInter, S::kModel));
+    upload_matrix<F>(dev, b.w_gu, k::interleave_gate_up(concat({&l.w_gate, &l.w_up}), S::kInter, S::kModel));
     upload_matrix<F>(dev, b.w_down, l.w_down);
+    dev.upload(b.input_norm, l.input_norm);
+    dev.upload(b.post_norm, l.post_norm);
     if constexpr (S::kQkNorm) {
         dev.upload(b.q_norm, l.q_norm);
         dev.upload(b.k_norm, l.k_norm);
@@ -167,13 +167,8 @@ std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, cons
     }
     const Dims table{std::size_t(S::kVocab), d};
     upload_matrix<F>(dev, m.embedding, read("model.embed_tokens.weight", table));
-    // The lm_head (the embedding table itself, whether or not the file repeats it) with the final RMSNorm folded into
-    // its columns.
-    const auto final_norm = read("model.norm.weight", {d});
-    const auto lm_head =
-        st->find("lm_head.weight") ? read("lm_head.weight", table) : read("model.embed_tokens.weight", table);
+    dev.upload(m.final_norm, read("model.norm.weight", {d}));
     if (!err.empty()) return std::unexpected(err);
-    upload_matrix<F>(dev, m.lm_head, k::fold_norm(lm_head, final_norm));
     return m;
 }
 
