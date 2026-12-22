@@ -68,6 +68,13 @@ public:
         m.data.assign(m.bytes, 0);
         std::memcpy(m.data.data(), data.data(), data.size() * sizeof(T));
     }
+    template <class T>
+    std::vector<T> download(const Buffer<T>& b) const {
+        const Memory& m = memory[reinterpret_cast<std::size_t>(b.native_handle()) - 1];
+        std::vector<T> out(b.size());
+        if (!m.data.empty()) std::memcpy(out.data(), m.data.data(), out.size() * sizeof(T));
+        return out;
+    }
     template <auto K>
     std::expected<Kernel<K>, std::string> load() const {
         return {};

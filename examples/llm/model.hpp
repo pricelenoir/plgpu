@@ -5,12 +5,14 @@
 #include "../../kernels/decode_block.hpp"
 #include "../../kernels/quantize.hpp"
 #include "safetensors.hpp"
+#include "weight_cache.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <expected>
 #include <numbers>
+#include <print>
 #include <string>
 #include <vector>
 
@@ -145,10 +147,12 @@ template <class S, k::Format F, k::Precision KV, class Device>
 using Model = decltype(k::make_decode_model<F, S, KV>(std::declval<const Device&>(), 1, 1, 1));
 
 // Load the checkpoint in `dir` into a decode model in format F with room for max_tokens tokens and KV caches of max_len
-// positions, a multiple of 32, in precision KV.
+// positions, a multiple of 32, in precision KV. With `cache`, the converted weights are read from a file next to the
+// checkpoint, which the first load writes: `cache` names the format in the file's name.
 template <class S, k::Format F, k::Precision KV = k::Precision::f32, class Device>
 std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, const std::string& dir, int max_tokens,
-                                                         int max_len = k::kDecodeMaxLen) {
+                                                         int max_len = k::kDecodeMaxLen,
+                                                         const std::string& cache = "") {
     auto st = SafeTensors::open(dir);
     if (!st) return std::unexpected(st.error());
     using Dims = std::vector<std::size_t>;
@@ -166,7 +170,22 @@ std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, cons
     auto qk_norm = [&](const std::string& name) { return S::kQkNorm ? read(name, {hd}) : std::vector<float>(); };
 
     auto m = k::make_decode_model<F, S, KV>(dev, S::kLayers, S::kVocab, max_tokens, max_len);
+    if (st->find("lm_head.weight")) m.lm_head = k::make_decode_weights<F>(dev, std::size_t(S::kVocab), d);
     const k::RopeTables rope = k::rope_tables(S::rope_frequencies(), max_len);
+    std::string cache_path, header;
+    if (!cache.empty()) {
+        auto h = cache_header(dir, std::string(S::kName) + " " + cache);
+        if (!h) return std::unexpected(h.error());
+        header = std::move(*h);
+        cache_path = dir + "/plgpu-" + cache + ".cache";
+        if (read_cache(dev, m, cache_path, header)) {
+            for (const auto& layer : m.layers) {
+                dev.upload(layer.cos_table, rope.cos);
+                dev.upload(layer.sin_table, rope.sin);
+            }
+            return m;
+        }
+    }
     for (int i = 0; i < S::kLayers; ++i) {
         const std::string p = "model.layers." + std::to_string(i) + ".";
         LayerWeights l{
@@ -181,12 +200,13 @@ std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, cons
     }
     const Dims table{std::size_t(S::kVocab), d};
     upload_matrix<F>(dev, m.embedding, read("model.embed_tokens.weight", table));
-    if (st->find("lm_head.weight")) {
-        m.lm_head = k::make_decode_weights<F>(dev, std::size_t(S::kVocab), d);
-        upload_matrix<F>(dev, *m.lm_head, read("lm_head.weight", table));
-    }
+    if (m.lm_head) upload_matrix<F>(dev, *m.lm_head, read("lm_head.weight", table));
     dev.upload(m.final_norm, read("model.norm.weight", {d}));
     if (!err.empty()) return std::unexpected(err);
+    if (!cache.empty()) {
+        // The model is loaded: without the file, the next load is slow again, and that's all.
+        if (auto r = write_cache(dev, m, cache_path, header); !r) std::println(stderr, "{}", r.error());
+    }
     return m;
 }
 

@@ -2,6 +2,7 @@
 //
 //   llm <model dir> "prompt" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
 //       [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] [--no-prefill] [--warmup]
+//       [--cache]
 //
 // The backends are the ones this build has; the default is the first of them.
 // The default format is q8: q4 is faster and takes half the memory, but gets more answers wrong.
@@ -15,7 +16,9 @@
 // The prompt runs as a prefill (GEMMs and flash attention), which also samples the first token; --no-prefill runs it
 // through the decode step one token at a time instead. --ids prints the prompt's and the output's token ids (to compare
 // with tools/llm_reference.py). --warmup runs the prompt a few times untimed first, until the GPU's clocks are up;
-// without it, the prompt's time is a cold process's first GPU work.
+// without it, the prompt's time is a cold process's first GPU work. --cache keeps the converted weights in the model's
+// directory (plgpu-<format>.cache, as large as the weights in that format), so that later runs with --cache load
+// faster.
 #ifdef PLGPU_HAVE_METAL
 #include <plgpu/metal_runtime.hpp>
 #endif
@@ -54,7 +57,7 @@ using Clock = std::chrono::steady_clock;
 struct Options {
     std::string dir, prompt, format = "q8", backend;
     int tokens = 200, depth = 4;
-    bool raw = false, ids = false, prefill = true, warmup = false;
+    bool raw = false, ids = false, prefill = true, warmup = false, cache = false;
     k::Sampling sampling;
 };
 
@@ -91,7 +94,8 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
         std::println(stderr, "kernel load failed: {}", prefill_kernels.error());
         return 1;
     }
-    auto model = llm::load<S, F, kP.kv_cache>(dev, o.dir, max_tokens, k::prefill_rows(max_tokens));
+    auto model =
+        llm::load<S, F, kP.kv_cache>(dev, o.dir, max_tokens, k::prefill_rows(max_tokens), o.cache ? o.format : "");
     if (!model) {
         std::println(stderr, "{}", model.error());
         return 1;
@@ -238,6 +242,8 @@ int main(int argc, char** argv) {
             o.prefill = false;
         } else if (a == "--warmup") {
             o.warmup = true;
+        } else if (a == "--cache") {
+            o.cache = true;
         } else if (a == "--ids") {
             o.ids = true;
         } else {
@@ -248,7 +254,7 @@ int main(int argc, char** argv) {
         std::println(stderr,
                      "usage: llm <model dir> \"prompt\" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] "
                      "[--tokens N] [--depth D] [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] "
-                     "[--no-prefill] [--warmup]");
+                     "[--no-prefill] [--warmup] [--cache]");
         return 2;
     }
     if (o.tokens == 0 || o.depth == 0) {
