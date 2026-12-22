@@ -127,6 +127,33 @@ With `add_subdirectory(plgpu)`, link `plgpu_metal`, `plgpu_webgpu`, `plgpu_openc
 CMake, add `include/` to the include path and compile with `-std=c++26 -freflection`. To only generate shader source,
 [`single_include/plgpu.hpp`](single_include/plgpu.hpp) is the whole library in one file.
 
+## Write only the math
+
+With `plgpu/tensor.hpp`, a kernel can be a formula over tensors. The build decides how to run it on the GPU:
+
+```cpp
+#include <plgpu/tensor.hpp>
+
+constexpr auto softmax(plgpu::tensor<2> x) {  // [rows, n]
+    auto e = exp(x - max(x));                 // max, min, sum and mean are over a row
+    return e / sum(e);
+}
+
+auto kernel = device.load<plgpu::plan<softmax>>();
+device.dispatch(*kernel, {.out = y, .x = x, .n = n}, plgpu::plan_count<softmax>(rows, n));
+```
+
+`matmul(x, w)` multiplies by a weight matrix, and the math around it runs in the same kernel:
+
+```cpp
+constexpr auto project(plgpu::tensor<2> x, plgpu::tensor<2> w, plgpu::tensor<1> bias) {
+    return max(matmul(x, w) + bias, 0);  // x [m, k], w [n, k], bias [n]
+}
+```
+
+A function can have one `matmul`, or reductions over rows, and works on floats. [`tensor.hpp`](include/plgpu/tensor.hpp)
+lists the operations.
+
 ## Tune a kernel
 
 The fastest block sizes and thread counts differ between GPUs. If a kernel takes them as template parameters, a small

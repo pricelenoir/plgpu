@@ -1681,6 +1681,8 @@ protected:
     Graph* g_;
 
 private:
+    friend struct loop_parts;  // tensor.hpp's loops, whose number of carries isn't known from a type
+
     static constexpr void check_index(const value& index) {
         if (index.type() == Type::f32 || index.type() == Type::b1) {
             trace_error("plgpu: a buffer or array index must be an integer");
@@ -9290,7 +9292,7 @@ using args_of = typename detail::kernel_traits<decltype(Kernel)>::args;
 
 namespace detail {
 
-// A template argument spelled for an identifier: an enumerator's name, an integer in decimal, true or false. Arguments
+// A template argument spelled for an identifier: an enumerator's or a function's name, an integer in decimal, true or false. Arguments
 // of any other type are all spelled "x".
 consteval std::string spell_template_argument(std::meta::info arg) {
     if (std::meta::is_type(arg) || std::meta::is_template(arg)) return "x";  // type_of would throw
@@ -9303,6 +9305,12 @@ consteval std::string spell_template_argument(std::meta::info arg) {
     if (type == ^^int) return format_int(std::meta::extract<int>(arg));
     if (type == ^^unsigned) return format_uint(std::meta::extract<unsigned>(arg));
     if (type == ^^bool) return std::meta::extract<bool>(arg) ? "true" : "false";
+    if (std::meta::is_pointer_type(type) && std::meta::is_function_type(std::meta::remove_pointer(type))) {
+        // Its name in the compiler's spelling, without scopes and template arguments: "ns::f<int>" -> "f".
+        std::string_view text = std::meta::display_string_of(arg);
+        text = text.substr(0, text.find('<'));
+        return std::string(text.substr(text.find_last_of(":&* (") + 1));  // npos + 1 = 0
+    }
     return "x";
 }
 

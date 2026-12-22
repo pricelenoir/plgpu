@@ -6,6 +6,7 @@
 # kind:    tiles  (1-D tiles: arithmetic, masks, reductions, scans, sorts, loops; gen.py)
 #          blocks (2-D tiles: staged blocks, dot, row reductions; gen_blocks.py)
 #          memory (atomics, shared arrays, bf16, elementwise kernels; gen_memory.py)
+#          math   (functions of tensors, plgpu/tensor.hpp; gen_math.py)
 # variant: all (default: Metal, WebGPU, OpenCL and the CUDA emulator on a Mac; CUDA on Linux),
 #          webgpu-plain (WebGPU without subgroups), metal-checked (out-of-bounds checks), metal-safe (Metal's safe
 #          math), half (memory only: half buffers on Metal, OpenCL and CUDA)
@@ -30,6 +31,7 @@ case $kind in
     tiles) gen=gen.py driver=fuzz.cpp ;;
     blocks) gen=gen_blocks.py driver=fuzz_blocks.cpp ;;
     memory) gen=gen_memory.py driver=fuzz.cpp ;;
+    math) gen=gen_math.py driver=fuzz_math.cpp ;;
     *) echo "unknown kind: $kind" >&2; exit 2 ;;
 esac
 flags=()

@@ -199,6 +199,12 @@ plgpu_compile_fail(wgsl_half "plgpu::half buffers need the Metal, OpenCL or CUDA
 plgpu_compile_fail(wgsl_narrow_block "can't load_block an 8-bit or bf16 buffer")
 plgpu_compile_fail(wgsl_workgroup_memory "declares more than 32 KB of WGSL workgroup memory")
 plgpu_compile_fail(std_math_on_value "std_math_on_value.cpp:[0-9]+:.*use plgpu's math \\(plgpu::sqrt")
+# Functions of tensors (plgpu/tensor.hpp).
+plgpu_compile_fail(math_reduces_a_number "this is already one number per row")
+plgpu_compile_fail(math_returns_mask "a plan<> function returns numbers; use where")
+plgpu_compile_fail(math_two_matmuls "at most one matmul")
+plgpu_compile_fail(math_matmul_and_sum "can.t have both a matmul and a sum")
+plgpu_compile_fail(math_plain_parameter "the parameters of a plan<> function are plgpu::tensor<1>, tensor<2> or scalar")
 
 # Another project can add plgpu with add_subdirectory and link it, without setting any compiler flags itself.
 add_test(NAME cmake_consumer
@@ -256,6 +262,7 @@ add_test(NAME single_header_compiles
                         -DSHADER=$s -I${CMAKE_CURRENT_BINARY_DIR}/single examples/compiler_explorer.cpp || exit 1; done"
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 plgpu_test(tune_gpu_test tests/tune_gpu_test.cpp ${all_backends})  # plgpu/tune.hpp
+plgpu_test(tensor_gpu_test tests/tensor_gpu_test.cpp ${all_backends})  # plgpu/tensor.hpp
 if(gpu_backends)
   plgpu_test(flash_gpu_test tests/flash_gpu_test.cpp ${gpu_backends})  # 2048 tokens: too slow on the emulator
   plgpu_program(llm examples/llm/llm.cpp ${gpu_backends})  # generate text with Qwen3-0.6B or Llama 3.2 1B

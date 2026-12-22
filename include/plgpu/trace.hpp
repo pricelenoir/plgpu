@@ -1061,6 +1061,8 @@ protected:
     Graph* g_;
 
 private:
+    friend struct loop_parts;  // tensor.hpp's loops, whose number of carries isn't known from a type
+
     static constexpr void check_index(const value& index) {
         if (index.type() == Type::f32 || index.type() == Type::b1) {
             trace_error("plgpu: a buffer or array index must be an integer");

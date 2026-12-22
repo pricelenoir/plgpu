@@ -6,6 +6,7 @@
 #include "bench_util.hpp"
 
 #include <plgpu/metal_runtime.hpp>
+#include <plgpu/tensor.hpp>
 
 #include "../kernels/attention.hpp"
 #include "../kernels/gemm.hpp"
@@ -34,6 +35,37 @@ DispatchFn plgpu_gemm(const mr::Device& dev, const mr::Kernel<plgpu_kernels::gem
                                    mr::Device::Groups{s / BN, s / BM, 1}, repeat))
             .gpu_seconds;
     };
+}
+
+// silu(x * w^T + bias) from plain math (plgpu/tensor.hpp) vs. the hand-written GEMM and epilogue it replaces.
+constexpr auto project_math(plgpu::tensor<2> x, plgpu::tensor<2> w, plgpu::tensor<1> bias) {
+    auto v = matmul(x, w) + bias;
+    return v / (1 + exp(-v));
+}
+void math_section(const mr::Device& dev) {
+    constexpr int M = 384, N = 3072, K = 1024;
+    auto x = dev.buffer<float>(M * K), w = dev.buffer<float>(N * K), bias = dev.buffer<float>(N);
+    auto z = dev.buffer<float>(M * N), y = dev.buffer<float>(M * N);
+    for (auto* b : {&x, &w, &bias}) fill_pattern(*b);
+    auto gemm = or_die(dev.load<plgpu_kernels::gemm_wt<64, 64, 16, 256, plgpu_kernels::Precision::f32>>());
+    auto silu = or_die(dev.load<plgpu_kernels::bias_silu>());
+    auto math = or_die(dev.load<plgpu::plan<project_math>>());
+    const auto grid = plgpu::plan_groups<project_math>(dev, M, N);
+    const auto stats = measure(
+        {[&](int r) {
+             return or_die(dev.dispatch(gemm, {.c = z, .a = x, .w = w, .m = M, .n = N, .k = K}, grid, r)).gpu_seconds;
+         },
+         [&](int r) {
+             return or_die(dev.dispatch(silu, {.y = y, .z = z, .bias = bias, .n = N}, M * N, r)).gpu_seconds;
+         },
+         [&](int r) {
+             return or_die(
+                        dev.dispatch(math, {.out = y, .x = x, .w = w, .bias = bias, .m = M, .n = N, .k = K}, grid, r))
+                 .gpu_seconds;
+         }},
+        30, 10, 10);
+    std::println("\nsilu(x w^T + bias), {}x{}x{}: gemm_wt {} + bias_silu {}, from plain math {}", M, N, K,
+                 us(stats[0].gpu_amortized), us(stats[1].gpu_amortized), us(stats[2].gpu_amortized));
 }
 
 // The unfused q4 GEMM + bias + SiLU at the transformer block's gate projection (M=256, K=1024, N=3072), interleaved:
@@ -168,6 +200,7 @@ int main() {
                          100.0 * flops / kPeakFlops / stats[i].gpu_amortized);
         }
     }
+    math_section(dev);
     q4_gemm_section(dev);
     return 0;
 }

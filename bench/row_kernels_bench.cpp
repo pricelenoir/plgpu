@@ -4,6 +4,7 @@
 #include "row_kernels_harness.hpp"
 
 #include <plgpu/metal_runtime.hpp>
+#include <plgpu/tensor.hpp>
 
 #include "../kernels/layer_norm.hpp"
 #include "../kernels/rms_norm.hpp"
@@ -17,6 +18,17 @@ namespace {
 namespace mr = plgpu::metal_runtime;
 using namespace plgpu_test;
 using namespace plgpu_bench;
+
+// The same kernels from plain math (plgpu/tensor.hpp), for rows of any length and of at most MaxRow.
+template <int MaxRow>
+constexpr auto rms_norm_math(plgpu::tensor<2, MaxRow> x, plgpu::tensor<1> weight, plgpu::scalar eps) {
+    return x * rsqrt(mean(x * x) + eps) * weight;
+}
+template <int MaxRow>
+constexpr auto softmax_math(plgpu::tensor<2, MaxRow> x) {
+    auto e = exp(x - max(x));
+    return e / sum(e);
+}
 
 struct Shape {
     int rows, n;
@@ -53,6 +65,10 @@ int main() {
     auto sm_short = or_die(dev.load<plgpu_kernels::softmax_short>());
     auto rms_hand = or_die(dev.pipeline(kRmsNormHandwritten, "rms_norm_handwritten"));
     auto sm_hand = or_die(dev.pipeline(kSoftmaxHandwritten, "softmax_handwritten"));
+    auto rms_any = or_die(dev.load<plgpu::plan<&rms_norm_math<0>>>());
+    auto rms_1024 = or_die(dev.load<plgpu::plan<&rms_norm_math<1024>>>());
+    auto sm_any = or_die(dev.load<plgpu::plan<&softmax_math<0>>>());
+    auto sm_1024 = or_die(dev.load<plgpu::plan<&softmax_math<1024>>>());
     auto copy = or_die(dev.pipeline(kCopyMsl, "copy"));
     const float eps = 1e-6f;
 
@@ -71,17 +87,22 @@ int main() {
         const mr::Binding cb[] = {mr::Binding::of(dst), mr::Binding::of(x)};
         const double bytes = 8.0 * double(elems) + 4.0 * s.n;
         print_header("RMSNorm", s, bytes);
-        const char* names[] = {"plgpu rms_norm", "hand-written", "copy (same bytes)"};
-        print_rows(
-            names,
-            measure({timed([&](int r) {
-                         return dev.dispatch(rms, {.y = y, .x = x, .weight = w, .n = n, .eps = eps},
-                                             std::size_t(s.rows), r);
-                     }),
-                     timed([&](int r) { return dev.dispatch_groups(rms_hand, hb, {std::size_t(s.rows)}, 256, r); }),
-                     timed([&](int r) { return dev.dispatch(copy, cb, elems, r); })},
-                    s.singles, s.batches, s.batch_size),
-            bytes);
+        auto math = [&](const auto& kernel) {
+            return timed([&](int r) {
+                return dev.dispatch(kernel, {.out = y, .x = x, .weight = w, .eps = eps, .n = n}, std::size_t(s.rows),
+                                    r);
+            });
+        };
+        const char* names[] = {"plgpu rms_norm", "hand-written", "copy (same bytes)", "math, any length",
+                               "math, limit 1024"};
+        std::vector<DispatchFn> kernels = {
+            timed([&](int r) {
+                return dev.dispatch(rms, {.y = y, .x = x, .weight = w, .n = n, .eps = eps}, std::size_t(s.rows), r);
+            }),
+            timed([&](int r) { return dev.dispatch_groups(rms_hand, hb, {std::size_t(s.rows)}, 256, r); }),
+            timed([&](int r) { return dev.dispatch(copy, cb, elems, r); }), math(rms_any)};
+        if (n <= 1024) kernels.push_back(math(rms_1024));
+        print_rows(names, measure(kernels, s.singles, s.batches, s.batch_size), bytes);
     }
 
     // The LayerNorm variants, 134 MB shapes only. x in, y out, plus weight and bias.
@@ -126,15 +147,21 @@ int main() {
         const mr::Binding cb[] = {mr::Binding::of(dst), mr::Binding::of(x)};
         const double bytes = 8.0 * double(elems);
         print_header("softmax", s, bytes);
+        auto math = [&](const auto& kernel) {
+            return timed(
+                [&](int r) { return dev.dispatch(kernel, {.out = y, .x = x, .n = n}, std::size_t(s.rows), r); });
+        };
         std::vector<DispatchFn> kernels = {
             timed([&](int r) { return dev.dispatch(sm, {.y = y, .x = x, .n = n}, std::size_t(s.rows), r); }),
             timed([&](int r) { return dev.dispatch_groups(sm_hand, hb, {std::size_t(s.rows)}, 1024, r); }),
-            timed([&](int r) { return dev.dispatch(copy, cb, elems, r); })};
+            timed([&](int r) { return dev.dispatch(copy, cb, elems, r); }), math(sm_any)};
         if (n <= plgpu_kernels::kSoftmaxShortMaxRow) {  // the program<256> variant fits this row length
             kernels.push_back(
                 timed([&](int r) { return dev.dispatch(sm_short, {.y = y, .x = x, .n = n}, std::size_t(s.rows), r); }));
+            kernels.push_back(math(sm_1024));
         }
-        const char* names[] = {"plgpu softmax", "hand-written", "copy (same bytes)", "plgpu softmax_short"};
+        const char* names[] = {"plgpu softmax",    "hand-written",        "copy (same bytes)",
+                               "math, any length", "plgpu softmax_short", "math, limit 1024"};
         print_rows(names, measure(kernels, s.singles, s.batches, s.batch_size), bytes);
     }
     return 0;
