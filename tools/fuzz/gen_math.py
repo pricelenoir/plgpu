@@ -50,7 +50,7 @@ def function(name, product):  # product: around one matmul, else with reductions
             let(f"{R.randint(-9, 9)}.0f {R.choice('+-')} {a}", 32, a in rowwise)
         elif kind == "neg":
             a = number()
-            let(f"-{a}", numbers[a], a in rowwise)
+            let(f"{R.choice(['-', 'abs'])}({a})", numbers[a], a in rowwise)
         elif kind == "compare":
             a, b = number(), number()
             let(f"{a} {R.choice(['<', '<=', '>', '>=', '==', '!='])} {b}", None, {a, b} <= rowwise)

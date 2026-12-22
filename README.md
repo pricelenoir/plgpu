@@ -10,7 +10,46 @@ the host-side bindings.
 [**Try it in Compiler Explorer**](https://godbolt.org/clientstate/eyJzZXNzaW9ucyI6W3siaWQiOjEsImxhbmd1YWdlIjoiYysrIiwic291cmNlIjoiLy8gQSBHUFUga2VybmVsIGluIHN0YW5kYXJkIEMrKywgdHVybmVkIGludG8gc2hhZGVyIHNvdXJjZSB3aGlsZSB0aGlzIGZpbGUgY29tcGlsZXMuXG4vLyAtRFNIQURFUj1tZXRhbCwgd2dzbCwgb3BlbmNsIG9yIGN1ZGEgcGlja3MgdGhlIGxhbmd1YWdlLlxuI2luY2x1ZGUgPGh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9wcmljZWxlbm9pci9wbGdwdS9tYWluL3NpbmdsZV9pbmNsdWRlL3BsZ3B1LmhwcD5cblxuI2luY2x1ZGUgPGNzdGRpbz5cblxuc3RydWN0IFJtc05vcm1BcmdzIHtcbiAgICBwbGdwdTo6b3V0PGZsb2F0PiB5OyAgLy8gW3Jvd3MsIG5dXG4gICAgcGxncHU6OmluPGZsb2F0PiB4O1xuICAgIHBsZ3B1Ojp1bmlmb3JtPGludD4gbjtcbn07XG5cbi8vIE9uZSBwcm9ncmFtICgyNTYgR1BVIHRocmVhZHMpIHBlciByb3c6IHkgPSB4IC8gc3FydChtZWFuKHggKiB4KSkuXG5jb25zdGV4cHIgdm9pZCBybXNfbm9ybShwbGdwdTo6cHJvZ3JhbTwyNTY%2BJiB0LCBjb25zdCBSbXNOb3JtQXJncyYgcCkge1xuICAgIHQucmVxdWlyZShwLm4gPD0gMTAyNCwgXCJhIHJvdyBpcyBhdCBtb3N0IDEwMjQgbG9uZ1wiKTtcbiAgICBhdXRvIGNvbCA9IHQuYXJhbmdlPDEwMjQ%2BKCk7ICAvLyBzcHJlYWQgb3ZlciB0aGUgdGhyZWFkcywgNCBlYWNoXG4gICAgYXV0byBpbl9yb3cgPSBjb2wgPCBwLm47XG4gICAgYXV0byB4ID0gdC5sb2FkKHAueCwgdC5wcm9ncmFtX2lkKCkgKiBwLm4gKyBjb2wsIGluX3JvdywgMC4wZik7XG4gICAgYXV0byBzY2FsZSA9IHBsZ3B1OjpuYW1lZChcInNjYWxlXCIsIHBsZ3B1Ojpyc3FydChwbGdwdTo6c3VtKHggKiB4KSAvIHBsZ3B1OjpjYXN0PGZsb2F0PihwLm4pKSk7XG4gICAgdC5zdG9yZShwLnksIHQucHJvZ3JhbV9pZCgpICogcC5uICsgY29sLCB4ICogc2NhbGUsIGluX3Jvdyk7XG4gICAgLy8gTWlzdGFrZXMgYXJlIGNvbXBpbGUgZXJyb3JzLiBUcnkgbWF4KHgpIGluc3RlYWQgb2Ygc3VtKHggKiB4KTogdGhlIGxhbmVzIHBhc3QgdGhlIHJvdydzIGVuZCBob2xkIDAsIG5vdCAtaW5maW5pdHkuXG59XG5cbmludCBtYWluKCkgeyBzdGQ6OnB1dHMocGxncHU6OmNvbXBpbGU8cGxncHU6OlNIQURFUiwgcm1zX25vcm0%2BKCkpOyB9XG4iLCJjb21waWxlcnMiOltdLCJleGVjdXRvcnMiOlt7ImFyZ3VtZW50cyI6IiIsImFyZ3VtZW50c1Zpc2libGUiOmZhbHNlLCJjb21waWxlciI6eyJpZCI6ImcxNjIiLCJsaWJzIjpbXSwib3B0aW9ucyI6Ii1zdGQ9YysrMjYgLWZyZWZsZWN0aW9uIC1EU0hBREVSPW1ldGFsIn0sImNvbXBpbGVyRmxhZ3NWaXNpYmxlIjp0cnVlLCJjb21waWxlck91dHB1dFZpc2libGUiOnRydWUsImNvbXBpbGVyVmlzaWJsZSI6ZmFsc2UsInN0ZGluIjoiIiwic3RkaW5WaXNpYmxlIjpmYWxzZSwid3JhcCI6ZmFsc2V9LHsiYXJndW1lbnRzIjoiIiwiYXJndW1lbnRzVmlzaWJsZSI6ZmFsc2UsImNvbXBpbGVyIjp7ImlkIjoiZzE2MiIsImxpYnMiOltdLCJvcHRpb25zIjoiLXN0ZD1jKysyNiAtZnJlZmxlY3Rpb24gLURTSEFERVI9d2dzbCJ9LCJjb21waWxlckZsYWdzVmlzaWJsZSI6dHJ1ZSwiY29tcGlsZXJPdXRwdXRWaXNpYmxlIjp0cnVlLCJjb21waWxlclZpc2libGUiOmZhbHNlLCJzdGRpbiI6IiIsInN0ZGluVmlzaWJsZSI6ZmFsc2UsIndyYXAiOmZhbHNlfSx7ImFyZ3VtZW50cyI6IiIsImFyZ3VtZW50c1Zpc2libGUiOmZhbHNlLCJjb21waWxlciI6eyJpZCI6ImcxNjIiLCJsaWJzIjpbXSwib3B0aW9ucyI6Ii1zdGQ9YysrMjYgLWZyZWZsZWN0aW9uIC1EU0hBREVSPW9wZW5jbCJ9LCJjb21waWxlckZsYWdzVmlzaWJsZSI6dHJ1ZSwiY29tcGlsZXJPdXRwdXRWaXNpYmxlIjp0cnVlLCJjb21waWxlclZpc2libGUiOmZhbHNlLCJzdGRpbiI6IiIsInN0ZGluVmlzaWJsZSI6ZmFsc2UsIndyYXAiOmZhbHNlfSx7ImFyZ3VtZW50cyI6IiIsImFyZ3VtZW50c1Zpc2libGUiOmZhbHNlLCJjb21waWxlciI6eyJpZCI6ImcxNjIiLCJsaWJzIjpbXSwib3B0aW9ucyI6Ii1zdGQ9YysrMjYgLWZyZWZsZWN0aW9uIC1EU0hBREVSPWN1ZGEifSwiY29tcGlsZXJGbGFnc1Zpc2libGUiOnRydWUsImNvbXBpbGVyT3V0cHV0VmlzaWJsZSI6dHJ1ZSwiY29tcGlsZXJWaXNpYmxlIjpmYWxzZSwic3RkaW4iOiIiLCJzdGRpblZpc2libGUiOmZhbHNlLCJ3cmFwIjpmYWxzZX1dfV19): one kernel, and its
 Metal, WGSL, OpenCL and CUDA source.
 
-## Example
+## Your first kernel
+
+You need GCC 16 or later and CMake 3.28 or later (`brew install gcc cmake` on macOS). On Linux you also need your GPU's
+OpenCL driver and the OpenCL headers and loader (`ocl-icd-opencl-dev` on Debian and Ubuntu).
+
+```sh
+git clone https://github.com/pricelenoir/plgpu
+cd plgpu/examples/first_kernel
+cmake -B build -DCMAKE_CXX_COMPILER=g++-16
+cmake --build build
+build/first_kernel
+```
+
+The example standardizes the rows of a matrix on the GPU, on Metal on a Mac and OpenCL elsewhere, and prints the largest
+difference from the same math on the CPU. Its kernel is only the formula, and the build decides how to run it:
+
+```cpp
+#include <plgpu/tensor.hpp>
+
+constexpr auto standardize(plgpu::tensor<2> x, plgpu::scalar eps) {  // x is [rows, n]
+    auto centered = x - mean(x);                                     // mean, sum, max and min are over a row
+    return centered / sqrt(mean(centered * centered) + eps);
+}
+```
+
+Change the formula in [`main.cpp`](examples/first_kernel/main.cpp) to make it your own, or copy the folder and point its
+`CMakeLists.txt` at plgpu. `matmul(x, w)` multiplies by a weight matrix, and the math around it runs in the same kernel:
+
+```cpp
+constexpr auto project(plgpu::tensor<2> x, plgpu::tensor<2> w, plgpu::tensor<1> bias) {
+    return max(matmul(x, w) + bias, 0);  // x [m, k], w [n, k], bias [n]
+}
+```
+
+A function can have one `matmul`, or reductions over rows, and works on floats. [`tensor.hpp`](include/plgpu/tensor.hpp)
+lists the operations and shows how to dispatch a `matmul`.
+
+## Write a kernel by hand
+
+For control over threads, memory and loops, write the kernel itself:
 
 ```cpp
 #include <plgpu/metal_runtime.hpp>
@@ -126,33 +165,6 @@ target_link_libraries(app PRIVATE plgpu::plgpu)  # on macOS, plgpu::metal or plg
 With `add_subdirectory(plgpu)`, link `plgpu_metal`, `plgpu_webgpu`, `plgpu_opencl` or `plgpu_cuda` for a runtime. Without
 CMake, add `include/` to the include path and compile with `-std=c++26 -freflection`. To only generate shader source,
 [`single_include/plgpu.hpp`](single_include/plgpu.hpp) is the whole library in one file.
-
-## Write only the math
-
-With `plgpu/tensor.hpp`, a kernel can be a formula over tensors. The build decides how to run it on the GPU:
-
-```cpp
-#include <plgpu/tensor.hpp>
-
-constexpr auto softmax(plgpu::tensor<2> x) {  // [rows, n]
-    auto e = exp(x - max(x));                 // max, min, sum and mean are over a row
-    return e / sum(e);
-}
-
-auto kernel = device.load<plgpu::plan<softmax>>();
-device.dispatch(*kernel, {.out = y, .x = x, .n = n}, plgpu::plan_count<softmax>(rows, n));
-```
-
-`matmul(x, w)` multiplies by a weight matrix, and the math around it runs in the same kernel:
-
-```cpp
-constexpr auto project(plgpu::tensor<2> x, plgpu::tensor<2> w, plgpu::tensor<1> bias) {
-    return max(matmul(x, w) + bias, 0);  // x [m, k], w [n, k], bias [n]
-}
-```
-
-A function can have one `matmul`, or reductions over rows, and works on floats. [`tensor.hpp`](include/plgpu/tensor.hpp)
-lists the operations.
 
 ## Tune a kernel
 

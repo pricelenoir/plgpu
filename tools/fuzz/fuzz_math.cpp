@@ -11,6 +11,9 @@
 using Host = hf::hv<float>;
 
 namespace hf {
+inline hv<float> abs(const hv<float>& a) {
+    return mapn([](float x) { return x < 0 ? -x : x; }, a);
+}
 // x: a row [k]; w: a whole matrix [n, k].
 inline hv<float> matmul(const hv<float>& x, const hv<float>& w) {
     hv<float> out{w.n / x.n, std::vector<float>(w.n / x.n)};
@@ -24,17 +27,16 @@ struct Run {
     const Device& dev;
     const char* name;
 
-    // A function around a matmul, on 2 x 3 blocks, in the default shape and a smaller one.
+    // A function around a matmul: an [m, n] result, the shared dimension kk.
     template <auto F, auto Kernel, int BM, int BN>
-    void product(auto host) {
+    void product(auto host, int m, int n, int kk) {
         auto k = load_kernel<Kernel>(dev);
         if (!k) {
             std::println("LOADFAIL {} {}: {}", name, plgpu::kernel_name<Kernel>(), k.error());
             ++failures;
             return;
         }
-        const int m = 2 * BM, n = 3 * BN, kk = 48;
-        std::mt19937 rng(BM);
+        std::mt19937 rng(m + n);
         std::vector<float> x(m * kk), w(n * kk), z(m * n), g(n), want;
         for (auto* v : {&x, &w, &z, &g}) std::ranges::generate(*v, [&] { return float(int(rng() % 33) - 16); });
         const float h = 3;
@@ -44,6 +46,7 @@ struct Run {
             want.insert(want.end(), out.d.begin(), out.d.end());
         }
         auto up = [&](const auto& v) { return plgpu_test::uploaded(dev, v); };
+        want.push_back(-77);  // past the end: must stay as it was
         auto out = up(std::vector<float>(want.size(), -77));
         auto r = dev.dispatch(
             *k, {.out = out, .x = up(x), .w = up(w), .z = up(z), .g = up(g), .h = h, .m = m, .n = n, .k = kk},
@@ -51,7 +54,8 @@ struct Run {
         ++runs;
         if (!r) std::println("RUNFAIL {} {}: {}", name, plgpu::kernel_name<Kernel>(), r.error());
         if (!r || !same(dev.download(out), want, [&](std::size_t i) {
-                return std::format("{} {} [{}, {}]", name, plgpu::kernel_name<Kernel>(), i / n, i % n);
+                return std::format("{} {} {}x{}x{} [{}, {}]", name, plgpu::kernel_name<Kernel>(), m, n, kk, i / n,
+                                   i % n);
             })) {
             ++failures;
         }
@@ -60,8 +64,10 @@ struct Run {
     template <auto F>
     void go(auto host) {
         if constexpr (plgpu::detail::math_shape<F>().matmul) {
-            product<F, plgpu::plan<F>, 64, 64>(host);
-            product<F, plgpu::matmul_plan<F, 32, 16, 16, 128>, 32, 16>(host);
+            product<F, plgpu::plan<F>, 64, 64>(host, 128, 192, 48);
+            product<F, plgpu::plan<F>, 64, 64>(host, 1, 70, 5);
+            product<F, plgpu::plan<F>, 64, 64>(host, 90, 70, 39);
+            product<F, plgpu::matmul_plan<F, 32, 16, 16, 128>, 32, 16>(host, 64, 48, 48);
         } else {
             rows<F>(host);
         }

@@ -120,7 +120,7 @@ public:
     // line instead of a libstdc++ overload list.
     operator float() const = delete (
         "plgpu: a traced value isn't a number at compile time; use plgpu's math (plgpu::sqrt, plgpu::rsqrt, "
-        "plgpu::exp, plgpu::max, plgpu::min) instead of std:: functions");
+        "plgpu::exp, plgpu::log, plgpu::tanh, plgpu::abs, plgpu::max, plgpu::min) instead of std:: functions");
 
     // Element k of a 1-D tile as a scalar, the same in every thread. k is a C++ int, so it's known while tracing:
     // `x[0]`, `x[N - 1]`. Program kernels only; float, int or unsigned tiles.
@@ -560,7 +560,8 @@ constexpr value unary(Op op, const A& a, bool float_only) {
     const value x = a;
     if (x.type() == Type::b1 || x.type() == Type::bf16 || x.type() == Type::f16 ||
         (float_only && x.type() != Type::f32)) {
-        trace_error("plgpu: exp, rsqrt and sqrt need float operands; negation needs a number (cast bf16 first)");
+        trace_error(
+            "plgpu: exp, log, sqrt, rsqrt, tanh and abs need float operands; negation needs a number (cast bf16 first)");
     }
     return access::make(
         *access::graph_of(x),
@@ -709,6 +710,18 @@ constexpr value rsqrt(const A& a) {
 template <detail::traced A>
 constexpr value sqrt(const A& a) {
     return detail::unary(Op::sqrt, a, true);
+}
+template <detail::traced A>
+constexpr value log(const A& a) {  // natural
+    return detail::unary(Op::log, a, true);
+}
+template <detail::traced A>
+constexpr value tanh(const A& a) {
+    return detail::unary(Op::tanh, a, true);
+}
+template <detail::traced A>
+constexpr value abs(const A& a) {
+    return detail::unary(Op::abs, a, true);
 }
 template <detail::operand A, detail::operand B>
     requires(detail::traced<A> || detail::traced<B>)
@@ -1159,8 +1172,9 @@ private:
     template <class T>
     constexpr void store_impl(int param, const value& index, const value& v, int mask) {
         check_index(index);
-        if (index.cols() > 0 || v.cols() > 0)
-            trace_error("plgpu: store takes 1-D tiles; a 2-D tile is written with store_block (no 2-D scatters)");
+        // 2-D: each element of the tile at its own index, e.g. to leave out a block's elements past the matrix.
+        if (index.cols() != v.cols()) trace_error("plgpu: store takes an index and a value of the same shape");
+        if (index.cols() > 0 && g_->threads == 0) trace_error("plgpu: a 2-D store needs a program kernel");
         if (v.type() != element_type<T>()) trace_error("plgpu: stored value's type != buffer's");
         if (index.size() == 0 && v.size() > 0) trace_error("plgpu: a tile can't be stored at a scalar index");
         if (g_->params[static_cast<std::size_t>(param)].atomic) {

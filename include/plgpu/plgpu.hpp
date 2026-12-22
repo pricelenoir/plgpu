@@ -34,8 +34,8 @@ using args_of = typename detail::kernel_traits<decltype(Kernel)>::args;
 
 namespace detail {
 
-// A template argument spelled for an identifier: an enumerator's or a function's name, an integer in decimal, true or false. Arguments
-// of any other type are all spelled "x".
+// A template argument spelled for an identifier: an enumerator's or a function's name, an integer in decimal, true or
+// false. Arguments of any other type are all spelled "x".
 consteval std::string spell_template_argument(std::meta::info arg) {
     if (std::meta::is_type(arg) || std::meta::is_template(arg)) return "x";  // type_of would throw
     const std::meta::info type = std::meta::dealias(std::meta::type_of(arg));

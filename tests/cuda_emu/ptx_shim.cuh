@@ -35,6 +35,9 @@ __device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsi
 __device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 
 __device__ __forceinline__ float expf(float x) { return __nvvm_ex2_approx_f(x * 1.4426950408889634f); }
+__device__ __forceinline__ float logf(float x) { return __nvvm_lg2_approx_f(x) * 0.6931471805599453f; }
+__device__ __forceinline__ float fabsf(float x) { return __nvvm_fabs_f(x); }
+__device__ __forceinline__ float tanhf(float x) { return 1.0f - 2.0f / (expf(2.0f * x) + 1.0f); }
 __device__ __forceinline__ float sqrtf(float x) { return __nvvm_sqrt_rn_f(x); }
 __device__ __forceinline__ float rsqrtf(float x) { return __nvvm_rsqrt_approx_f(x); }
 __device__ __forceinline__ float max(float a, float b) { return __nvvm_fmax_f(a, b); }

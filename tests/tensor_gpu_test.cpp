@@ -49,6 +49,15 @@ Row exp(const Row& a) {
 Row sqrt(const Row& a) {
     return zip(a, 0.0, [](double x, double) { return std::sqrt(x); });
 }
+Row log(const Row& a) {
+    return zip(a, 0.0, [](double x, double) { return std::log(x); });
+}
+Row tanh(const Row& a) {
+    return zip(a, 0.0, [](double x, double) { return std::tanh(x); });
+}
+Row abs(const Row& a) {
+    return zip(a, 0.0, [](double x, double) { return std::abs(x); });
+}
 Row rsqrt(const Row& a) { return 1.0 / sqrt(a); }
 Row min(const Row& a, const Row& b) {
     return zip(a, b, [](double x, double y) { return std::min(x, y); });
@@ -96,6 +105,15 @@ constexpr auto clip_outliers(X x, G g, S amount) {
 template <class X, class G, class S>
 constexpr auto silu_gate(X x, G g, S amount) {  // no reductions
     return x / (1 + exp(-x)) * g + amount;
+}
+template <class X, class G, class S>
+constexpr auto functions(X x, G g, S amount) {  // tanh of values up to 300, where a careless one overflows
+    return tanh(x * 100) + tanh(x) + log(abs(x) + amount) * g;
+}
+template <class X, class G, class S>
+constexpr auto functions_of_a_row(X x, G g, S amount) {
+    auto size = max(abs(x));
+    return tanh(x / size) * log(sum(abs(x * g)) + amount);
 }
 template <class X, class G, class S>
 constexpr auto count_above(X x, G g, S amount) {  // one number per row, through three sweeps
@@ -156,7 +174,7 @@ bool check_matmul(const char* backend, const Device& dev, std::size_t m, std::si
                              Row(std::vector<double>(g.begin(), g.end())), Row(0.25));
         want.insert(want.end(), out.v.begin(), out.v.end());
     }
-    auto out = uploaded(dev, std::vector<float>(m * n));
+    auto out = uploaded(dev, std::vector<float>(m * n + 1, 99.0f));  // one more, to see that it isn't written
     auto run = dev.dispatch(*kernel,
                             {.out = out,
                              .x = uploaded(dev, x),
@@ -169,8 +187,11 @@ bool check_matmul(const char* backend, const Device& dev, std::size_t m, std::si
                              .k = int(k)},
                             plgpu::plan_groups<F, BM, BN>(dev, m, n));
     if (!run) return report(false, what + ": " + run.error());
-    const double err = max_scaled_error(dev.download(out), want);
-    return report(err <= 1e-5, std::format("{}: error {:.1e}", what, err));
+    std::vector<float> got = dev.download(out);
+    const bool in_bounds = got.back() == 99.0f;
+    got.pop_back();
+    const double err = max_scaled_error(got, want);
+    return report(in_bounds && err <= 1e-5, std::format("{}: error {:.1e}", what, err));
 }
 
 }  // namespace
@@ -187,6 +208,8 @@ int main() {
         CHECK(clip_outliers, tensor<2>, any);
         CHECK(silu_gate, tensor<2>, any);
         CHECK(count_above, tensor<2>, any);
+        CHECK(functions, tensor<2>, any);
+        CHECK(functions_of_a_row, tensor<2>, any);
         using Short = tensor<2, 1000>;
         CHECK(softmax, Short, short_rows);
         CHECK(layer_norm, Short, short_rows);
@@ -195,9 +218,22 @@ int main() {
 #undef CHECK
         constexpr auto kProject = &project<tensor<2>, G, scalar>;
         constexpr auto kHost = &project<Row, Row, Row>;
-        ok &= check_matmul<plgpu::plan<kProject>, kHost, kProject, 64, 64>(name, dev, 128, 192, 80);
+        struct Shape {
+            std::size_t m, n, k;
+        };
+        for (const auto [m, n, k] : {Shape{128, 192, 80}, Shape{1, 1, 1}, Shape{65, 100, 33}, Shape{63, 64, 16}}) {
+            ok &= check_matmul<plgpu::plan<kProject>, kHost, kProject, 64, 64>(name, dev, m, n, k);
+        }
         ok &=
             check_matmul<plgpu::matmul_plan<kProject, 32, 32, 32, 128>, kHost, kProject, 32, 32>(name, dev, 32, 96, 64);
+        auto blocks = dev.template load<plgpu::matmul_plan<kProject, 32, 32, 32, 128>>();
+        auto b1 = uploaded(dev, std::vector<float>(33 * 32));
+        ok &= report(
+            blocks &&
+                !dev.dispatch(
+                    *blocks, {.out = b1, .x = b1, .w = b1, .y = b1, .g = b1, .amount = 1.0f, .m = 33, .n = 32, .k = 32},
+                    plgpu::plan_groups<kProject, 32, 32>(dev, 33, 32)),
+            std::format("{} matmul_plan refuses part of a block", name));
         // A row longer than promised is an error at the dispatch.
         auto kernel = dev.template load<plgpu::plan<&softmax<Short, G, scalar>>>();
         auto b = uploaded(dev, std::vector<float>(2000));

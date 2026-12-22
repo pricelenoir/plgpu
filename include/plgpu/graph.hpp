@@ -65,6 +65,9 @@ enum class Op : unsigned char {
     exp,            // e^a
     rsqrt,          // 1 / sqrt(a)
     sqrt,           // sqrt(a)
+    log,            // the natural logarithm of a
+    tanh,           // tanh(a)
+    abs,            // |a|, for floats
     add,            // a + b
     sub,            // a - b
     mul,            // a * b
@@ -287,7 +290,12 @@ struct Graph {
                 return !a.masked ? Lanes{} : is(a, -kInf) ? known(0.0f) : is(a, 0.0f) ? known(1.0f) : unknown;
             case Op::sqrt:
                 return !a.masked ? Lanes{} : is(a, 0.0f) ? known(0.0f) : unknown;
+            case Op::tanh:
+                return !a.masked ? Lanes{} : is(a, 0.0f) ? known(0.0f) : unknown;
+            case Op::abs:
+                return !a.masked ? Lanes{} : a.known ? known(a.v < 0.0f ? -a.v : a.v) : unknown;
             case Op::rsqrt:
+            case Op::log:
                 return !a.masked ? Lanes{} : unknown;
             case Op::add:
             case Op::sub:

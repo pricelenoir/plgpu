@@ -160,6 +160,7 @@ constexpr bool is_reserved_wgsl(std::string_view name) {
         "priv", "pub", "readonly", "ref", "regardless", "resource", "restrict", "self", "set", "shared", "smooth",
         "snorm", "std", "subroutine", "super", "target", "trait", "type", "unless", "unorm", "unsafe", "unsized",
         "use", "varying", "where", "writeonly", "read", "read_write", "max", "min", "exp", "sqrt", "inverseSqrt",
+        "log", "tanh", "abs",
         "dot", "workgroupBarrier", "atomicAdd", "atomicLoad", "atomicStore", "atomicCompareExchangeWeak",
         "subgroupAdd", "subgroupMax", "subgroupMin", "subgroupExclusiveAdd", "subgroupShuffleXor"});
     // clang-format on
@@ -172,7 +173,7 @@ constexpr bool is_reserved_cl(std::string_view name) {
     return detail::one_of(name, {
         "global", "local", "constant", "private", "kernel", "read_only", "write_only", "read_write", "restrict",
         "uchar", "ushort", "uint", "ulong", "size_t", "float4", "uint3", "barrier", "max", "min", "exp", "sqrt",
-        "rsqrt", "dot", "as_float", "as_int", "as_uint", "atomic_add", "atomic_cmpxchg", "get_group_id",
+        "rsqrt", "log", "tanh", "fabs", "dot", "as_float", "as_int", "as_uint", "atomic_add", "atomic_cmpxchg", "get_group_id",
         "get_num_groups", "get_local_id", "get_global_id", "native_exp", "vload_half", "vstore_half_rte", "image2d_t"});
     // clang-format on
 }
@@ -187,7 +188,8 @@ constexpr bool is_reserved_cu(std::string_view name) {
         "private", "protected", "public", "register", "return", "short", "signed", "sizeof", "static", "struct",
         "switch", "template", "this", "throw", "try", "typedef", "typename", "union", "unsigned", "using", "virtual",
         "void", "volatile", "while", "threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize", "float4", "uint2",
-        "uint3", "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf",
+        "uint3", "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf", "logf", "tanhf",
+        "fabsf",
         "atomicAdd", "as_float", "as_int", "as_uint", "dot", "__syncthreads", "__shfl_xor_sync"});
     // clang-format on
 }
@@ -1973,6 +1975,9 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             case Op::exp:
             case Op::rsqrt:
             case Op::sqrt:
+            case Op::log:
+            case Op::tanh:
+            case Op::abs:
                 define(i);
                 body += n.op == Op::neg ? "-"
                         // OpenCL: native_exp, as Metal's fast math does (1.8x on decode_values)
@@ -1982,8 +1987,18 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         : n.op == Op::rsqrt ? (cu   ? "rsqrtf("
                                                : cl ? "rsqrt("
                                                     : "inverseSqrt(")
-                                            : (cu ? "sqrtf(" : "sqrt(");
+                        : n.op == Op::sqrt  ? (cu ? "sqrtf(" : "sqrt(")
+                        : n.op == Op::log   ? (cu ? "logf(" : "log(")
+                        : n.op == Op::tanh  ? (cu   ? "tanhf("
+                                               : cl ? "tanh("
+                                                    // Metal's own, which naga and Chrome may call, is wrong past 40; 20
+                                                    // already gives 1
+                                                    : "tanh(clamp(")
+                                            : (cu   ? "fabsf("
+                                               : cl ? "fabs("
+                                                    : "abs(");
                 put_as(n.a, value_type(n.type), tile);
+                if (n.op == Op::tanh && !cl) body += ", -20.0f, 20.0f)";
                 if (n.op != Op::neg) body += ')';
                 close_define(n);
                 break;

@@ -1,55 +1,39 @@
-// plgpu/tensor.hpp: kernels from plain math. Optional: plgpu.hpp doesn't
-// include it.
+// plgpu/tensor.hpp: kernels from plain math. Optional: plgpu.hpp doesn't include it.
 //
-//   constexpr auto rms_norm(plgpu::tensor<2> x, plgpu::tensor<1> g,
-//   plgpu::scalar eps) {
+//   constexpr auto rms_norm(plgpu::tensor<2> x, plgpu::tensor<1> g, plgpu::scalar eps) {
 //       return x * rsqrt(mean(x * x) + eps) * g;
 //   }
 //   auto kernel = device.load<plgpu::plan<rms_norm>>();
-//   device.dispatch(*kernel, {.out = y, .x = x, .g = g, .eps = 1e-6f, .n = n},
-//   plgpu::plan_count<rms_norm>(rows, n));
+//   device.dispatch(*kernel, {.out = y, .x = x, .g = g, .eps = 1e-6f, .n = n}, plgpu::plan_count<rms_norm>(rows, n));
 //
-// The function says what to compute; plan<> decides how, and is an ordinary
-// kernel for everything else in plgpu. Its arguments are the function's
-// parameters by name, `out` for the result, and `n`, the length of a row.
+// The function says what to compute; plan<> decides how, and is an ordinary kernel for everything else in plgpu. Its
+// arguments are the function's parameters by name, `out` for the result, and `n`, the length of a row.
 //
-//   - tensor<2>: a [rows, n] buffer. tensor<2, 1024> promises rows of at most
-//   1024, so a row can stay in registers;
+//   - tensor<2>: a [rows, n] buffer. tensor<2, 1024> promises rows of at most 1024, so a row can stay in registers;
 //   - tensor<1>: an [n] buffer, the same for every row;
 //   - scalar: one float;
-//   - sum, mean, max, min: over a row. One number per row, usable with the
-//   row's elements again;
-//   - matmul(x, w): x [m, k] times w [n, k] transposed, a weight matrix as
-//   models store it. At most one per function;
-//   - + - * /, comparisons, & | !, where, exp, sqrt, rsqrt, max(a, b), min(a,
-//   b): element by element.
+//   - sum, mean, max, min: over a row. One number per row, usable with the row's elements again;
+//   - matmul(x, w): x [m, k] times w [n, k] transposed, a weight matrix as models store it. At most one per function;
+//   - + - * /, comparisons, & | !, where, exp, log, sqrt, rsqrt, tanh, abs, max(a, b), min(a, b): element by element.
 //
 // The result is [rows, n], or [rows] if the function returns a reduction.
 //
-// The plan. A value that depends on a reduction isn't known until the whole row
-// has been read, so the function is cut into sweeps over the row: RMSNorm takes
-// two, the sum of squares and then the output. Without reductions there's one
+// The plan. A value that depends on a reduction isn't known until the whole row has been read, so the function is cut
+// into sweeps over the row: RMSNorm takes two, the sum of squares and then the output. Without reductions there's one
 // thread per element. With them there's one program per row:
-//   - rows of any length: each sweep is a loop over tiles of 1024 elements. A
-//   value two sweeps need is computed twice,
+//   - rows of any length: each sweep is a loop over tiles of 1024 elements. A value two sweeps need is computed twice,
 //     which costs less than writing it to memory and reading it back;
-//   - rows with a promised limit: the row is one tile, loaded once, and every
-//   sweep works on it in registers.
+//   - rows with a promised limit: the row is one tile, loaded once, and every sweep works on it in registers.
 //
-// With a matmul, a program computes one block of the [m, n] result and applies
-// the rest of the function to it before storing it. The arguments end with m, n
+// With a matmul, a program computes one block of the [m, n] result and applies the rest of the function to it before
+// storing it. The matrices can have any size; multiples of 64 rows and columns run fastest. The arguments end with m, n
 // and k, and the grid comes from plan_groups:
 //
-//   constexpr auto project(plgpu::tensor<2> x, plgpu::tensor<2> w,
-//   plgpu::tensor<1> bias) {
+//   constexpr auto project(plgpu::tensor<2> x, plgpu::tensor<2> w, plgpu::tensor<1> bias) {
 //       return matmul(x, w) + bias;
 //   }
-//   device.dispatch(*kernel, {.out = y, .x = x, .w = w, .bias = b, .m = m, .n =
-//   n, .k = k},
+//   device.dispatch(*kernel, {.out = y, .x = x, .w = w, .bias = b, .m = m, .n = n, .k = k},
 //                   plgpu::plan_groups<project>(device, m, n));
-//
-// m, n and k must be multiples of the block sizes: 64, 64 and 16, or
-// matmul_plan's template arguments.
 #pragma once
 
 #include <plgpu/plgpu.hpp>
@@ -80,8 +64,7 @@ struct MathNode {
     float imm = 0.0f;            // literal
     bool per_element = false;    // one value per element, else one per row
     bool is_mask = false;
-    int sweep = 0;  // per element: the sweep that can compute it. Per row: how
-                    // many sweeps must have finished
+    int sweep = 0;  // per element: the sweep that can compute it. Per row: how many sweeps must have finished
 };
 struct MathGraph {
     std::vector<MathNode> nodes;
@@ -91,11 +74,17 @@ struct math;
 
 }  // namespace detail
 
-// A value of the function: a node of its graph. Directly in plgpu, so that
-// exp(x) finds plgpu::exp by itself.
+// A value of the function: a node of its graph. Directly in plgpu, so that exp(x) finds plgpu::exp by itself.
 class math_value {
 public:
     constexpr math_value(detail::MathGraph* g, int id) : g_(g), id_(id) {}
+
+    // Deleted with a hint, as plgpu::value's are.
+    explicit operator bool() const = delete (
+        "plgpu: a tensor has no value while the program compiles, so C++ `if` can't branch on it; use where(mask, a, b)");
+    operator float() const = delete (
+        "plgpu: a tensor isn't a number while the program compiles, so C++ functions can't take it; the functions for "
+        "tensors are exp, log, sqrt, rsqrt, tanh, abs, max, min, where, sum, mean and matmul, without std::");
 
 private:
     friend struct detail::math;
@@ -236,6 +225,9 @@ constexpr math_value operator!(const math_value& a) { return detail::math::unary
 constexpr math_value exp(const math_value& a) { return detail::math::unary(Op::exp, a); }
 constexpr math_value sqrt(const math_value& a) { return detail::math::unary(Op::sqrt, a); }
 constexpr math_value rsqrt(const math_value& a) { return detail::math::unary(Op::rsqrt, a); }
+constexpr math_value log(const math_value& a) { return detail::math::unary(Op::log, a); }
+constexpr math_value tanh(const math_value& a) { return detail::math::unary(Op::tanh, a); }
+constexpr math_value abs(const math_value& a) { return detail::math::unary(Op::abs, a); }
 
 template <detail::math_operand A, detail::math_operand B>
     requires(detail::math_traced<A> || detail::math_traced<B>)
@@ -361,8 +353,7 @@ struct plan_arguments {
     }
 };
 
-// Computes the function's nodes with a kernel context t, for one row or one
-// element.
+// Computes the function's nodes with a kernel context t, for one row or one element.
 template <class Context, class Args>
 struct planner {
     using Kind = MathNode::Kind;
@@ -387,8 +378,7 @@ struct planner {
         return *out;
     }
 
-    // The value of a parameter node: a tensor's elements at `index` (0 where ok
-    // is false), or a scalar.
+    // The value of a parameter node: a tensor's elements at `index` (0 where ok is false), or a scalar.
     constexpr value read(const MathNode& n, const value& index, const value* ok) {
         return argument(n, [&]<class A>(const A& a) -> value {
             if constexpr (std::same_as<A, uniform<float>>) {
@@ -429,9 +419,7 @@ struct planner {
                 case Kind::matmul:
                     break;
             }
-            trace_error(
-                "plgpu: internal error in plan<>: a reduction or matmul was "
-                "used before it was computed");
+            trace_error("plgpu: internal error in plan<>: a reduction or matmul was used before it was computed");
             return base;
         }();
         done[std::size_t(x)] = v;
@@ -448,8 +436,7 @@ struct loop_parts {
     static constexpr void end(context_base& t, const value& index) { t.end_loop(index); }
 };
 
-// Marks the nodes that computing x needs, reductions' operands left out unless
-// `through`.
+// Marks the nodes that computing x needs, reductions' operands left out unless `through`.
 constexpr void reach(const MathGraph& g, int x, bool through, std::vector<bool>& seen) {
     if (x < 0 || seen[std::size_t(x)]) return;
     seen[std::size_t(x)] = true;
@@ -484,8 +471,7 @@ constexpr void elementwise(ctx& t, const typename plan_arguments<F>::args& p) {
     t.store(p.out, i, plan.compute(root, i, nullptr));
 }
 
-// The plan with reductions: one program per row, whose tiles are `Tile`
-// elements long. OneTile: rows fit in one.
+// The plan with reductions: one program per row, whose tiles are `Tile` elements long. OneTile: rows fit in one.
 template <auto F, int Threads, int Tile, bool OneTile>
 constexpr void rowwise(program<Threads>& t, const typename plan_arguments<F>::args& p) {
     using Args = typename plan_arguments<F>::args;
@@ -499,11 +485,9 @@ constexpr void rowwise(program<Threads>& t, const typename plan_arguments<F>::ar
 
     std::vector<bool> needed(g.nodes.size());
     reach(g, root, true, needed);
-    // The nodes each sweep computes for every element, and the reductions it ends
-    // with.
+    // The nodes each sweep computes for every element, and the reductions it ends with.
     auto sweep = [&](int s) {
-        const bool last = s == result.sweep;  // only if the result is per element:
-                                              // it's stored by this sweep
+        const bool last = s == result.sweep;  // of a result per element: this sweep stores it
         std::vector<int> reductions;
         std::vector<bool> used(g.nodes.size());
         for (std::size_t x = 0; x < g.nodes.size(); ++x) {
@@ -517,8 +501,7 @@ constexpr void rowwise(program<Threads>& t, const typename plan_arguments<F>::ar
         for (std::size_t x = 0; x < g.nodes.size(); ++x) {
             if (used[x] && !g.nodes[x].per_element) plan.compute(int(x), zero, nullptr);
         }
-        auto tile = [&](const value& at) {  // the tile at positions `at`: returns
-                                            // what each reduction adds up
+        auto tile = [&](const value& at) {  // the tile at positions `at`: what each reduction adds up
             const value ok = at < p.n;
             std::vector<value> out;
             for (int r : reductions) {
@@ -566,63 +549,99 @@ constexpr void rowwise(program<Threads>& t, const typename plan_arguments<F>::ar
     }
 }
 
-// The plan with a matmul: one program per BM x BN block of the result, which
-// walks k in steps of BK.
-template <auto F, int BM, int BN, int BK, int Threads>
+// The plan with a matmul: one program per BM x BN block of the result, which walks k in steps of BK. AnySize: a block
+// may reach past the matrices, where it reads zeros and stores nothing. Testing every element for that is slow, and few
+// blocks need it, so the kernel has two versions of each loop, one with the tests and one without; all threads of a
+// program take the same one, and the other runs zero times.
+template <auto F, int BM, int BN, int BK, int Threads, bool AnySize>
 constexpr void blockwise(program<Threads>& t, const typename plan_arguments<F>::args& p) {
     using Kind = MathNode::Kind;
     MathGraph g;
     const int root = trace_math<F>(g);
-    t.require(p.m % BM == 0, "m is a multiple of the block's rows");
-    t.require(p.n % BN == 0, "n is a multiple of the block's columns");
-    t.require(p.k % BK == 0, "k is a multiple of the block's k step");
-    const value row0 = t.program_id(0) * BM, col0 = t.program_id(1) * BN;
-    planner<program<Threads>, typename plan_arguments<F>::args> plan{t, p, g, row0, {}};
-    plan.done.resize(g.nodes.size());
-
-    std::vector<bool> used(g.nodes.size());  // by the function's elementwise part,
-                                             // on elements of the result
+    int product = -1;
+    std::vector<bool> used(g.nodes.size());  // by the function's elementwise part, on elements of the result
     reach(g, root, false, used);
     for (std::size_t x = 0; x < g.nodes.size(); ++x) {
-        const MathNode& n = g.nodes[x];
-        if (n.kind == Kind::reduce)
-            trace_error(
-                "plgpu: a plan<> function can't have both a matmul and a "
-                "sum, mean, max or min");
-        if (n.kind != Kind::matmul) continue;
-        if (!used[x]) trace_error("plgpu: a plan<> function's result doesn't use its matmul");
-        if (used[std::size_t(n.a)] || used[std::size_t(n.b)]) {
-            trace_error("plgpu: a matmul's operands can't also be used element by element");
+        if (g.nodes[x].kind == Kind::reduce) {
+            trace_error("plgpu: a plan<> function can't have both a matmul and a sum, mean, max or min");
         }
-        plan.done[x] = t.for_range(0, p.k, BK, t.template zeros<float, BM, BN>(), [&](auto k0, auto sum) {
-            const value a = plan.argument(g.nodes[std::size_t(n.a)], [&]<class A>(const A& x) -> value {
-                if constexpr (std::same_as<A, in<float>>) return t.template load_block<BM, BK>(x, row0, k0, p.k);
-                return row0;
-            });
-            const value b = plan.argument(g.nodes[std::size_t(n.b)], [&]<class A>(const A& w) -> value {
-                if constexpr (std::same_as<A, in<float>>) {
-                    return t.template load_block_transposed<BK, BN>(w, col0, k0, p.k);
-                }
-                return row0;
-            });
-            return dot(a, b, sum);
-        });
+        if (g.nodes[x].kind == Kind::matmul) product = int(x);
     }
+    if (!used[std::size_t(product)]) trace_error("plgpu: a plan<> function's result doesn't use its matmul");
+    const MathNode matmul = g.nodes[std::size_t(product)];
+    if (used[std::size_t(matmul.a)] || used[std::size_t(matmul.b)]) {
+        trace_error("plgpu: a matmul's operands can't also be used element by element");
+    }
+    if constexpr (!AnySize) {
+        t.require(p.m % BM == 0, "m is a multiple of the block's rows");
+        t.require(p.n % BN == 0, "n is a multiple of the block's columns");
+        t.require(p.k % BK == 0, "k is a multiple of the block's k step");
+    }
+    const value row0 = t.program_id(0) * BM, col0 = t.program_id(1) * BN;
+    planner<program<Threads>, typename plan_arguments<F>::args> plan{t, p, g, row0, {}};
+
+    // One step of the product: `total` plus the blocks of x and w at k0.
+    auto step = [&]<bool Tested>(const value& k0, const value& total) {
+        auto block = [&]<bool OfW>(int x) {
+            return plan.argument(g.nodes[std::size_t(x)], [&]<class A>(const A& a) -> value {
+                if constexpr (std::same_as<A, uniform<float>>) {
+                    return row0;  // not reached: matmul() takes tensors only
+                } else if constexpr (OfW && Tested) {
+                    return t.template load_block_transposed<BK, BN>(a, col0, k0, p.k, bounds{0, p.n}, bounds{0, p.k},
+                                                                    0);
+                } else if constexpr (OfW) {
+                    return t.template load_block_transposed<BK, BN>(a, col0, k0, p.k);
+                } else if constexpr (Tested) {
+                    return t.template load_block<BM, BK>(a, row0, k0, p.k, bounds{0, p.m}, bounds{0, p.k}, 0);
+                } else {
+                    return t.template load_block<BM, BK>(a, row0, k0, p.k);
+                }
+            });
+        };
+        const value a = block.template operator()<false>(matmul.a), b = block.template operator()<true>(matmul.b);
+        return dot(a, b, total);
+    };
+    const value zeros = t.template zeros<float, BM, BN>();
+    const value whole = (row0 + BM <= p.m) & (col0 + BN <= p.n);
+    const value plain_k = AnySize ? plgpu::where(whole, p.k / BK * BK, 0) : value(p.k);  // the steps without tests
+    value total =
+        t.for_range(0, plain_k, BK, zeros, [&](auto k0, auto sum) { return step.template operator()<false>(k0, sum); });
+    if constexpr (AnySize) {
+        total = t.for_range(plain_k, p.k, BK, total,
+                            [&](auto k0, auto sum) { return step.template operator()<true>(k0, sum); });
+    }
+
+    // The rest of the function on the block. An element past the matrix reads the last one's operands: it isn't stored.
+    // After the loops, so that they don't hold the elements' positions in registers.
+    const value row = row0 + t.template row_index<BM, BN>(), column = col0 + t.template col_index<BM, BN>();
+    plan.done.resize(g.nodes.size());
+    plan.done[std::size_t(product)] = total;
     for (std::size_t x = 0; x < g.nodes.size(); ++x) {
         const MathNode& n = g.nodes[x];
         if (!used[x] || n.kind != Kind::vector) continue;
-        const value column = col0 + t.template col_index<BM, BN>();
-        plan.done[x] =
-            plan.read(n, n.rank == 1 ? column : (row0 + t.template row_index<BM, BN>()) * p.n + column, nullptr);
+        const value j = AnySize ? min(column, cast<unsigned>(value(p.n)) - 1u) : column;
+        if (n.rank == 1) {
+            plan.done[x] = plan.read(n, j, nullptr);
+        } else {
+            const value i = AnySize ? min(row, cast<unsigned>(value(p.m)) - 1u) : row;
+            plan.done[x] = plan.read(n, i * p.n + j, nullptr);
+        }
     }
-    t.store_block(p.out, row0, col0, p.n, plan.compute(root, row0, nullptr));
+    const value result = plan.compute(root, row0, nullptr);
+    if constexpr (AnySize) {
+        t.for_range(0, plgpu::where(whole, 1, 0), 1, [&](auto) { t.store_block(p.out, row0, col0, p.n, result); });
+        t.for_range(0, plgpu::where(whole, 0, 1), 1,
+                    [&](auto) { t.store(p.out, row * p.n + column, result, (row < p.m) & (column < p.n)); });
+    } else {
+        t.store_block(p.out, row0, col0, p.n, result);
+    }
 }
 
 template <auto F>
 consteval auto choose_plan() {
     constexpr int kMax = math_function<decltype(F)>::max_row;
     if constexpr (math_shape<F>().matmul) {
-        return &blockwise<F, 64, 64, 16, 256>;
+        return &blockwise<F, 64, 64, 16, 256, true>;
     } else if constexpr (math_shape<F>().sweeps == 0) {
         return &elementwise<F>;
     } else if constexpr (kMax == 0) {
@@ -639,10 +658,11 @@ template <auto F>
 inline constexpr auto plan = detail::choose_plan<F>();
 
 // The kernel for an F with a matmul, with other block sizes: the variants a tuner compares. The result is computed in
-// BM x BN blocks, k in steps of BK. BM = Threads / 4 is fastest on Metal: each thread then does the function's other
-// math on the part of the product it already holds in registers.
+// BM x BN blocks, k in steps of BK, and m, n and k must be multiples of them: without edges to handle it's faster. BM =
+// Threads / 4 is fastest on Metal: each thread then does the function's other math on the part of the product it
+// already holds in registers.
 template <auto F, int BM, int BN, int BK, int Threads>
-inline constexpr auto matmul_plan = &detail::blockwise<F, BM, BN, BK, Threads>;
+inline constexpr auto matmul_plan = &detail::blockwise<F, BM, BN, BK, Threads, false>;
 
 // The count to dispatch plan<F> with.
 template <auto F>
@@ -651,12 +671,11 @@ constexpr std::size_t plan_count(std::size_t rows, std::size_t n) {
     return detail::math_shape<F>().sweeps == 0 ? rows * n : rows;
 }
 
-// The grid to dispatch plan<F> with, for an F with a matmul whose result is [m,
-// n].
+// The grid to dispatch plan<F> with, for an F with a matmul whose result is [m, n].
 template <auto F, int BM = 64, int BN = 64, class Device>
 constexpr auto plan_groups(const Device&, std::size_t m, std::size_t n) {
     static_assert(detail::math_shape<F>().matmul, "plgpu: a function without a matmul is dispatched with plan_count");
-    return typename Device::Groups{m / BM, n / BN, 1};
+    return typename Device::Groups{(m + BM - 1) / BM, (n + BN - 1) / BN, 1};
 }
 
 }  // namespace plgpu

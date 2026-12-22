@@ -289,6 +289,9 @@ enum class Op : unsigned char {
     exp,            // e^a
     rsqrt,          // 1 / sqrt(a)
     sqrt,           // sqrt(a)
+    log,            // the natural logarithm of a
+    tanh,           // tanh(a)
+    abs,            // |a|, for floats
     add,            // a + b
     sub,            // a - b
     mul,            // a * b
@@ -511,7 +514,12 @@ struct Graph {
                 return !a.masked ? Lanes{} : is(a, -kInf) ? known(0.0f) : is(a, 0.0f) ? known(1.0f) : unknown;
             case Op::sqrt:
                 return !a.masked ? Lanes{} : is(a, 0.0f) ? known(0.0f) : unknown;
+            case Op::tanh:
+                return !a.masked ? Lanes{} : is(a, 0.0f) ? known(0.0f) : unknown;
+            case Op::abs:
+                return !a.masked ? Lanes{} : a.known ? known(a.v < 0.0f ? -a.v : a.v) : unknown;
             case Op::rsqrt:
+            case Op::log:
                 return !a.masked ? Lanes{} : unknown;
             case Op::add:
             case Op::sub:
@@ -740,7 +748,7 @@ public:
     // line instead of a libstdc++ overload list.
     operator float() const = delete (
         "plgpu: a traced value isn't a number at compile time; use plgpu's math (plgpu::sqrt, plgpu::rsqrt, "
-        "plgpu::exp, plgpu::max, plgpu::min) instead of std:: functions");
+        "plgpu::exp, plgpu::log, plgpu::tanh, plgpu::abs, plgpu::max, plgpu::min) instead of std:: functions");
 
     // Element k of a 1-D tile as a scalar, the same in every thread. k is a C++ int, so it's known while tracing:
     // `x[0]`, `x[N - 1]`. Program kernels only; float, int or unsigned tiles.
@@ -1180,7 +1188,8 @@ constexpr value unary(Op op, const A& a, bool float_only) {
     const value x = a;
     if (x.type() == Type::b1 || x.type() == Type::bf16 || x.type() == Type::f16 ||
         (float_only && x.type() != Type::f32)) {
-        trace_error("plgpu: exp, rsqrt and sqrt need float operands; negation needs a number (cast bf16 first)");
+        trace_error(
+            "plgpu: exp, log, sqrt, rsqrt, tanh and abs need float operands; negation needs a number (cast bf16 first)");
     }
     return access::make(
         *access::graph_of(x),
@@ -1329,6 +1338,18 @@ constexpr value rsqrt(const A& a) {
 template <detail::traced A>
 constexpr value sqrt(const A& a) {
     return detail::unary(Op::sqrt, a, true);
+}
+template <detail::traced A>
+constexpr value log(const A& a) {  // natural
+    return detail::unary(Op::log, a, true);
+}
+template <detail::traced A>
+constexpr value tanh(const A& a) {
+    return detail::unary(Op::tanh, a, true);
+}
+template <detail::traced A>
+constexpr value abs(const A& a) {
+    return detail::unary(Op::abs, a, true);
 }
 template <detail::operand A, detail::operand B>
     requires(detail::traced<A> || detail::traced<B>)
@@ -1779,8 +1800,9 @@ private:
     template <class T>
     constexpr void store_impl(int param, const value& index, const value& v, int mask) {
         check_index(index);
-        if (index.cols() > 0 || v.cols() > 0)
-            trace_error("plgpu: store takes 1-D tiles; a 2-D tile is written with store_block (no 2-D scatters)");
+        // 2-D: each element of the tile at its own index, e.g. to leave out a block's elements past the matrix.
+        if (index.cols() != v.cols()) trace_error("plgpu: store takes an index and a value of the same shape");
+        if (index.cols() > 0 && g_->threads == 0) trace_error("plgpu: a 2-D store needs a program kernel");
         if (v.type() != element_type<T>()) trace_error("plgpu: stored value's type != buffer's");
         if (index.size() == 0 && v.size() > 0) trace_error("plgpu: a tile can't be stored at a scalar index");
         if (g_->params[static_cast<std::size_t>(param)].atomic) {
@@ -3128,6 +3150,10 @@ constexpr bool is_reserved(std::string_view name) {
                                  "min",
                                  "exp",
                                  "sqrt",
+                                 "log",
+                                 "tanh",
+                                 "abs",
+                                 "precise",
                                  "rsqrt",
                                  "as_type",
                                  "simd_sum",
@@ -4683,8 +4709,17 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
             case Op::exp:
             case Op::rsqrt:
             case Op::sqrt:
+            case Op::log:
+            case Op::tanh:
+            case Op::abs:
                 define(i);
-                body += n.op == Op::neg ? "-" : n.op == Op::exp ? "exp(" : n.op == Op::rsqrt ? "rsqrt(" : "sqrt(";
+                body += n.op == Op::neg     ? "-"
+                        : n.op == Op::exp   ? "exp("
+                        : n.op == Op::rsqrt ? "rsqrt("
+                        : n.op == Op::sqrt  ? "sqrt("
+                        : n.op == Op::log   ? "log("
+                        : n.op == Op::abs   ? "abs("
+                                            : "precise::tanh(";  // the fast one is wrong for large values
                 put(n.a, tile);
                 body += n.op == Op::neg ? ";\n" : ");\n";
                 break;
@@ -5661,6 +5696,7 @@ constexpr bool is_reserved_wgsl(std::string_view name) {
         "priv", "pub", "readonly", "ref", "regardless", "resource", "restrict", "self", "set", "shared", "smooth",
         "snorm", "std", "subroutine", "super", "target", "trait", "type", "unless", "unorm", "unsafe", "unsized",
         "use", "varying", "where", "writeonly", "read", "read_write", "max", "min", "exp", "sqrt", "inverseSqrt",
+        "log", "tanh", "abs",
         "dot", "workgroupBarrier", "atomicAdd", "atomicLoad", "atomicStore", "atomicCompareExchangeWeak",
         "subgroupAdd", "subgroupMax", "subgroupMin", "subgroupExclusiveAdd", "subgroupShuffleXor"});
     // clang-format on
@@ -5673,7 +5709,7 @@ constexpr bool is_reserved_cl(std::string_view name) {
     return detail::one_of(name, {
         "global", "local", "constant", "private", "kernel", "read_only", "write_only", "read_write", "restrict",
         "uchar", "ushort", "uint", "ulong", "size_t", "float4", "uint3", "barrier", "max", "min", "exp", "sqrt",
-        "rsqrt", "dot", "as_float", "as_int", "as_uint", "atomic_add", "atomic_cmpxchg", "get_group_id",
+        "rsqrt", "log", "tanh", "fabs", "dot", "as_float", "as_int", "as_uint", "atomic_add", "atomic_cmpxchg", "get_group_id",
         "get_num_groups", "get_local_id", "get_global_id", "native_exp", "vload_half", "vstore_half_rte", "image2d_t"});
     // clang-format on
 }
@@ -5688,7 +5724,8 @@ constexpr bool is_reserved_cu(std::string_view name) {
         "private", "protected", "public", "register", "return", "short", "signed", "sizeof", "static", "struct",
         "switch", "template", "this", "throw", "try", "typedef", "typename", "union", "unsigned", "using", "virtual",
         "void", "volatile", "while", "threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize", "float4", "uint2",
-        "uint3", "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf",
+        "uint3", "uint4", "make_float4", "make_uint3", "make_uint4", "max", "min", "expf", "sqrtf", "rsqrtf", "logf", "tanhf",
+        "fabsf",
         "atomicAdd", "as_float", "as_int", "as_uint", "dot", "__syncthreads", "__shfl_xor_sync"});
     // clang-format on
 }
@@ -7474,6 +7511,9 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             case Op::exp:
             case Op::rsqrt:
             case Op::sqrt:
+            case Op::log:
+            case Op::tanh:
+            case Op::abs:
                 define(i);
                 body += n.op == Op::neg ? "-"
                         // OpenCL: native_exp, as Metal's fast math does (1.8x on decode_values)
@@ -7483,8 +7523,18 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         : n.op == Op::rsqrt ? (cu   ? "rsqrtf("
                                                : cl ? "rsqrt("
                                                     : "inverseSqrt(")
-                                            : (cu ? "sqrtf(" : "sqrt(");
+                        : n.op == Op::sqrt  ? (cu ? "sqrtf(" : "sqrt(")
+                        : n.op == Op::log   ? (cu ? "logf(" : "log(")
+                        : n.op == Op::tanh  ? (cu   ? "tanhf("
+                                               : cl ? "tanh("
+                                                    // Metal's own, which naga and Chrome may call, is wrong past 40; 20
+                                                    // already gives 1
+                                                    : "tanh(clamp(")
+                                            : (cu   ? "fabsf("
+                                               : cl ? "fabs("
+                                                    : "abs(");
                 put_as(n.a, value_type(n.type), tile);
+                if (n.op == Op::tanh && !cl) body += ", -20.0f, 20.0f)";
                 if (n.op != Op::neg) body += ')';
                 close_define(n);
                 break;
@@ -9292,8 +9342,8 @@ using args_of = typename detail::kernel_traits<decltype(Kernel)>::args;
 
 namespace detail {
 
-// A template argument spelled for an identifier: an enumerator's or a function's name, an integer in decimal, true or false. Arguments
-// of any other type are all spelled "x".
+// A template argument spelled for an identifier: an enumerator's or a function's name, an integer in decimal, true or
+// false. Arguments of any other type are all spelled "x".
 consteval std::string spell_template_argument(std::meta::info arg) {
     if (std::meta::is_type(arg) || std::meta::is_template(arg)) return "x";  // type_of would throw
     const std::meta::info type = std::meta::dealias(std::meta::type_of(arg));

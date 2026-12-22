@@ -128,6 +128,10 @@ constexpr bool is_reserved(std::string_view name) {
                                  "min",
                                  "exp",
                                  "sqrt",
+                                 "log",
+                                 "tanh",
+                                 "abs",
+                                 "precise",
                                  "rsqrt",
                                  "as_type",
                                  "simd_sum",
@@ -1683,8 +1687,17 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
             case Op::exp:
             case Op::rsqrt:
             case Op::sqrt:
+            case Op::log:
+            case Op::tanh:
+            case Op::abs:
                 define(i);
-                body += n.op == Op::neg ? "-" : n.op == Op::exp ? "exp(" : n.op == Op::rsqrt ? "rsqrt(" : "sqrt(";
+                body += n.op == Op::neg     ? "-"
+                        : n.op == Op::exp   ? "exp("
+                        : n.op == Op::rsqrt ? "rsqrt("
+                        : n.op == Op::sqrt  ? "sqrt("
+                        : n.op == Op::log   ? "log("
+                        : n.op == Op::abs   ? "abs("
+                                            : "precise::tanh(";  // the fast one is wrong for large values
                 put(n.a, tile);
                 body += n.op == Op::neg ? ";\n" : ");\n";
                 break;

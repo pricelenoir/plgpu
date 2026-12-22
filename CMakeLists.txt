@@ -9,7 +9,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
   message(FATAL_ERROR "plgpu needs GCC >= 16 for C++26 reflection; got ${CMAKE_CXX_COMPILER_ID} "
-                      "${CMAKE_CXX_COMPILER_VERSION}. Use the preset: cmake --preset default")
+                      "${CMAKE_CXX_COMPILER_VERSION}. Delete the build folder and configure again with "
+                      "-DCMAKE_CXX_COMPILER=g++-16, or here with the preset: cmake --preset default")
 endif()
 
 include(GNUInstallDirs)
@@ -202,6 +203,8 @@ plgpu_compile_fail(std_math_on_value "std_math_on_value.cpp:[0-9]+:.*use plgpu's
 # Functions of tensors (plgpu/tensor.hpp).
 plgpu_compile_fail(math_reduces_a_number "this is already one number per row")
 plgpu_compile_fail(math_returns_mask "a plan<> function returns numbers; use where")
+plgpu_compile_fail(math_std_function "error: use of deleted function .*the functions for tensors are exp, log")
+plgpu_compile_fail(math_if "error: use of deleted function .*use where")
 plgpu_compile_fail(math_two_matmuls "at most one matmul")
 plgpu_compile_fail(math_matmul_and_sum "can.t have both a matmul and a sum")
 plgpu_compile_fail(math_plain_parameter "the parameters of a plan<> function are plgpu::tensor<1>, tensor<2> or scalar")
@@ -212,6 +215,15 @@ add_test(NAME cmake_consumer
                  --build-and-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/consumer ${CMAKE_CURRENT_BINARY_DIR}/consumer
                  --build-generator ${CMAKE_GENERATOR}
                  --build-options -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+if(TARGET plgpu_metal OR TARGET plgpu_opencl)  # the example's runtime
+  add_test(NAME first_kernel
+           COMMAND ${CMAKE_CTEST_COMMAND}
+                   --build-and-test ${CMAKE_CURRENT_SOURCE_DIR}/examples/first_kernel
+                                    ${CMAKE_CURRENT_BINARY_DIR}/first_kernel
+                   --build-generator ${CMAKE_GENERATOR}
+                   --build-options -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+                   --test-command first_kernel)
+endif()
 # Or install plgpu and find_package it.
 set(PLGPU_TEST_PREFIX ${CMAKE_CURRENT_BINARY_DIR}/install-test)
 add_test(NAME install COMMAND ${CMAKE_COMMAND} --install ${CMAKE_CURRENT_BINARY_DIR} --prefix ${PLGPU_TEST_PREFIX})
