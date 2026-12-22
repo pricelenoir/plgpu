@@ -240,6 +240,7 @@ plgpu_test(survey_gpu_test tests/survey_gpu_test.cpp ${all_backends})  # kernels
 plgpu_test(block_gpu_test tests/block_gpu_test.cpp ${all_backends})  # a whole transformer block
 plgpu_test(decode_gpu_test tests/decode_gpu_test.cpp ${all_backends})  # decode steps in every weight format
 plgpu_test(token_loop_gpu_test tests/token_loop_gpu_test.cpp ${all_backends})  # sampling on the GPU, several layers
+plgpu_test(sampling_gpu_test tests/sampling_gpu_test.cpp ${all_backends})  # temperature, top-k, top-p
 plgpu_test(llm_gpu_test tests/llm_gpu_test.cpp ${all_backends})  # Qwen3's layer, and one of Llama's kind
 plgpu_test(tune_gpu_test tests/tune_gpu_test.cpp ${all_backends})  # plgpu/tune.hpp
 if(gpu_backends)

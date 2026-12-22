@@ -286,13 +286,14 @@ struct TokenKernels {
     KernelT<embed<F>> embed_row;
     KernelT<argmax_blocks> pick_blocks;
     KernelT<argmax> pick;
+    SampleKernels<KernelT> sample;
 };
 
 template <template <auto> class KernelT, Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
 std::expected<TokenKernels<KernelT, F, S, KV>, std::string> load_token_kernels(const Device& dev) {
     return gather<TokenKernels<KernelT, F, S, KV>>(load_decode_kernels<KernelT, F, S, KV>(dev),
                                                    dev.template load<embed<F>>(), dev.template load<argmax_blocks>(),
-                                                   dev.template load<argmax>());
+                                                   dev.template load<argmax>(), load_sample_kernels<KernelT>(dev));
 }
 
 // A whole decoder on the GPU: per-layer weights and KV caches, the embedding table ([vocab, d] in format F),
@@ -307,6 +308,8 @@ struct DecodeModel {
     FBuffer final_norm;  // the RMSNorm weight before the lm_head
     IBuffer tokens;
     int vocab;
+    SampleBuffers<FBuffer, IBuffer> candidates;
+    Sampling sampling = {};  // how encode_pick picks; greedy unless set
 };
 
 template <Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
@@ -327,7 +330,8 @@ auto make_decode_model(const Device& dev, int layers, int vocab, int max_tokens)
         make_decode_weights<F>(dev, std::size_t(vocab), S::kModel),
         f(S::kModel),
         dev.template buffer<int>(std::size_t(max_tokens) + 1),
-        vocab};
+        vocab,
+        make_sample_buffers(dev, vocab)};
 }
 
 // m.x = the embedding of tokens[t].
@@ -368,8 +372,15 @@ std::expected<void, std::string> encode_argmax(Batch& batch, const Kernels& k, c
                           std::size_t(1));
 }
 
-// Encode token t at cache position `pos`: embed tokens[t], run every layer (x/y ping-pong), the lm_head, and argmax
-// into tokens[t + 1]. 5 + 9 * layers dispatches (10 with QK-norm), nothing read back. With sample = false (a
+// tokens[t + 1] from m.logits, as m.sampling says.
+template <class Batch, class Kernels, class Model>
+std::expected<void, std::string> encode_pick(Batch& batch, const Kernels& k, const Model& m, int t) {
+    if (m.sampling.temperature == 0.0f) return encode_argmax(batch, k, m, m.logits, m.vocab, t);
+    return encode_sample(batch, k.sample, m.candidates, m.logits, m.vocab, m.tokens, t, m.sampling);
+}
+
+// Encode token t at cache position `pos`: embed tokens[t], run every layer (x/y ping-pong), the lm_head, and pick
+// tokens[t + 1]. 5 + 9 * layers dispatches when greedy (10 with QK-norm), nothing read back. With sample = false (a
 // prompt token, whose successor is already in `tokens`), only the layers run: they fill the KV caches.
 template <Format F, class Batch, class Kernels, class Model>
 std::expected<void, std::string> encode_token(Batch& batch, const Kernels& k, const Model& m, int t, int pos,
@@ -383,10 +394,10 @@ std::expected<void, std::string> encode_token(Batch& batch, const Kernels& k, co
     }
     if (!sample) return {};
     if (auto r = encode_lm_head<F>(batch, k, m, m.layers.size() % 2 == 0 ? m.x : m.y); !r) return r;
-    return encode_argmax(batch, k, m, m.logits, m.vocab, t);
+    return encode_pick(batch, k, m, t);
 }
 
-// Greedy-decode `steps` tokens: token t at position pos0 + t, one submission per token, up to `depth` in flight. The
+// Decode `steps` tokens: token t at position pos0 + t, one submission per token, up to `depth` in flight. The
 // host writes tokens[0] before calling and reads tokens[1 .. steps] after.
 template <Format F, class Device, class Kernels, class Model>
 std::expected<void, std::string> decode_tokens(const Device& dev, const Kernels& k, const Model& m, int pos0, int steps,

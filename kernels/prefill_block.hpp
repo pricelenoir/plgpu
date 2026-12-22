@@ -10,7 +10,7 @@
 //   attn = flash_attention(q, k, v)        h = x + attn · Woᵀ   (half q, k, v except on WebGPU)
 //   hn = rms_norm(h)                       act = swiglu(hn · Wguᵀ)  (gate/up rows interleaved)
 //   y = h + act · Wdownᵀ
-// Then the last prompt row goes through the decode path's lm_head and argmax into tokens[P].
+// Then the last prompt row goes through the decode path's lm_head, which picks tokens[P].
 #pragma once
 
 #include "add.hpp"
@@ -426,8 +426,8 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
     return r;
 }
 
-// Encode the whole prefill of tokens[0 .. count) (count <= b.rows): every layer, then the lm_head and argmax of the
-// last prompt row into tokens[count]. Generation continues with encode_token at t = pos = count.
+// Encode the whole prefill of tokens[0 .. count) (count <= b.rows): every layer, then the lm_head of the last
+// prompt row, which picks tokens[count]. Generation continues with encode_token at t = pos = count.
 template <Format F, class Batch, class Kernels, class TokenKernels, class Model, class Buffers>
 std::expected<void, std::string> encode_prefill(Batch& batch, const Kernels& k, const TokenKernels& tk, const Model& m,
                                                 const Buffers& b, int count) {
@@ -449,7 +449,7 @@ std::expected<void, std::string> encode_prefill(Batch& batch, const Kernels& k, 
         return r;
     }
     if (auto r = encode_lm_head<F>(batch, tk, m, m.x); !r) return r;
-    return encode_argmax(batch, tk, m, m.logits, m.vocab, count - 1);
+    return encode_pick(batch, tk, m, count - 1);
 }
 
 }  // namespace plgpu_kernels

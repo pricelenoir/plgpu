@@ -162,6 +162,7 @@ there.
 |---|---|
 | `--format` | `q4`, `q8` (default) or `bf16`: smaller and faster to more accurate. |
 | `--backend` | `metal`, `cuda`, `webgpu` or `opencl`. The default is the first one in your build. |
+| `--temperature` | 0 (default) always takes the likeliest token; 0.7 is usual for varied text. Also `--top-k`, `--top-p` and `--seed`. |
 
 ## License
 

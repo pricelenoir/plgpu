@@ -1,18 +1,21 @@
 // Generate text with Qwen3-0.6B or Llama 3.2 1B on plgpu's kernels.
 //
 //   llm <model dir> "prompt" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
-//       [--raw] [--ids] [--no-prefill] [--warmup]
+//       [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] [--no-prefill] [--warmup]
 //
 // The backends are the ones this build has; the default is the first of them.
 // The default format is q8: q4 is faster and takes half the memory, but gets more answers wrong.
 //
 // <model dir> holds Hugging Face's files: model.safetensors and tokenizer.json. The prompt is sent as a user message in
-// the model's chat format, Qwen3 with thinking off (--raw: fed as is). Greedy decoding, stopping at the model's end
-// token or after N tokens (default 200). Each token runs on the GPU: embedding, layers, lm_head and argmax, with up to
-// D (default 4) tokens in flight. The prompt runs as one prefill submission (GEMMs and flash attention), which also
-// samples the first token; --no-prefill runs it through the decode step one token at a time instead. --ids prints the
-// prompt's and the output's token ids (to compare with tools/llm_reference.py). --warmup runs the prompt a few times
-// untimed first, until the GPU's clocks are up; without it, the prompt's time is a cold process's first GPU work.
+// the model's chat format, Qwen3 with thinking off (--raw: fed as is). Generation stops at the model's end token or
+// after N tokens (default 200). It always takes the likeliest token, unless --temperature is given (0.7 is a usual
+// value; higher is more varied): then it draws from the K likeliest (default 40, at most 64), cut to the fewest whose
+// probabilities reach P (default 0.95). The seed is printed, and --seed repeats a run. Each token runs on the GPU:
+// embedding, layers, lm_head and sampling, with up to D (default 4) tokens in flight. The prompt runs as one prefill
+// submission (GEMMs and flash attention), which also samples the first token; --no-prefill runs it through the decode
+// step one token at a time instead. --ids prints the prompt's and the output's token ids (to compare with
+// tools/llm_reference.py). --warmup runs the prompt a few times untimed first, until the GPU's clocks are up; without
+// it, the prompt's time is a cold process's first GPU work.
 #ifdef PLGPU_HAVE_METAL
 #include <plgpu/metal_runtime.hpp>
 #endif
@@ -36,7 +39,9 @@
 #include <cstdio>
 #include <expected>
 #include <format>
+#include <optional>
 #include <print>
+#include <random>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -50,6 +55,7 @@ struct Options {
     std::string dir, prompt, format = "q8", backend;
     int tokens = 200, depth = 4;
     bool raw = false, ids = false, prefill = true, warmup = false;
+    k::Sampling sampling;
 };
 
 double seconds_since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
@@ -91,6 +97,8 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
         return 1;
     }
     std::println(stderr, "loaded {} in {:.1f} s ({}, {})", S::kName, seconds_since(t0), o.format, o.backend);
+    model->sampling = o.sampling;
+    if (o.sampling.temperature > 0.0f) std::println(stderr, "seed: {}", o.sampling.seed);
 
     std::vector<int> init(std::size_t(max_tokens) + 1, -1);
     std::copy(prompt.begin(), prompt.end(), init.begin());
@@ -196,18 +204,23 @@ int generate_any(const std::expected<Device, std::string>& dev, const Options& o
     return status.value_or(1);
 }
 
-// A whole number of at least 1, or 0 if `s` isn't one.
-int parse_count(const std::string& s) {
-    int n = 0;
+// The number `s` spells, or nothing if it isn't one T holds.
+template <class T>
+std::optional<T> parse_number(const std::string& s) {
+    T n = 0;
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
-    return ec == std::errc() && end == s.data() + s.size() && n >= 1 ? n : 0;
+    return ec == std::errc() && end == s.data() + s.size() ? std::optional(n) : std::nullopt;
 }
+// A whole number of at least 1, or 0 if `s` isn't one.
+int parse_count(const std::string& s) { return std::max(parse_number<int>(s).value_or(0), 0); }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     Options o;
     std::vector<std::string> positional;
+    std::optional<float> temperature, top_p = o.sampling.top_p;
+    std::optional<unsigned> seed = std::random_device{}();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -219,6 +232,14 @@ int main(int argc, char** argv) {
             o.tokens = parse_count(value());
         } else if (a == "--depth") {
             o.depth = parse_count(value());
+        } else if (a == "--temperature") {
+            temperature = parse_number<float>(value()).value_or(-1.0f);
+        } else if (a == "--top-k") {
+            o.sampling.top_k = parse_count(value());
+        } else if (a == "--top-p") {
+            top_p = parse_number<float>(value());
+        } else if (a == "--seed") {
+            seed = parse_number<unsigned>(value());
         } else if (a == "--raw") {
             o.raw = true;
         } else if (a == "--no-prefill") {
@@ -234,13 +255,23 @@ int main(int argc, char** argv) {
     if (positional.size() != 2) {
         std::println(stderr,
                      "usage: llm <model dir> \"prompt\" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] "
-                     "[--tokens N] [--depth D] [--raw] [--ids] [--no-prefill] [--warmup]");
+                     "[--tokens N] [--depth D] [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] "
+                     "[--no-prefill] [--warmup]");
         return 2;
     }
     if (o.tokens == 0 || o.depth == 0) {
         std::println(stderr, "--tokens and --depth take a whole number of at least 1");
         return 2;
     }
+    const float temp = temperature.value_or(0.0f);
+    if (!(temp >= 0.0f && temp <= 100.0f) || o.sampling.top_k < 1 || o.sampling.top_k > k::kTopCandidates || !top_p ||
+        !(*top_p > 0.0f && *top_p <= 1.0f) || !seed) {
+        std::println(
+            stderr, "--temperature takes 0 to 100, --top-k 1 to {}, --top-p above 0 and up to 1, --seed a whole number",
+            k::kTopCandidates);
+        return 2;
+    }
+    o.sampling = {.temperature = temp, .top_k = o.sampling.top_k, .top_p = *top_p, .seed = *seed};
     o.dir = positional[0];
     o.prompt = positional[1];
 
