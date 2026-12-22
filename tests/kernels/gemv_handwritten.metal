@@ -1,6 +1,6 @@
 // Hand-written GEMV over four weight formats: y[r] = sum_c W[r, c] * x[c]. The baseline for kernels/gemv.hpp.
 //
-// Same data layout as the plgpu kernel: w holds the values, scales one float per 32 weights of the flat n*k index; q4
+// Same data layout as the plgpu kernel: w holds the values, scales one bfloat per 32 weights of the flat n*k index; q4
 // packs two weights per byte, the even one in the low nibble.
 //
 // Written the way a Metal programmer would for speed: one threadgroup (256 threads) per row, and each thread
@@ -19,7 +19,7 @@ enum Format : uint { kF32, kBf16, kQ8, kQ4 };
 
 // Weights [i, i+8) as two float4s. i is a multiple of 8, so all 8 share one quantization block.
 template <uint F>
-inline void load8(device const void* w, device const float* scales, uint i, thread float4& lo, thread float4& hi) {
+inline void load8(device const void* w, device const bfloat* scales, uint i, thread float4& lo, thread float4& hi) {
     if (F == kF32) {
         device const float4* p = reinterpret_cast<device const float4*>(static_cast<device const float*>(w) + i);
         lo = p[0];
@@ -30,12 +30,12 @@ inline void load8(device const void* w, device const float* scales, uint i, thre
         hi = float4(p[1]);
     } else if (F == kQ8) {
         device const char4* p = reinterpret_cast<device const char4*>(static_cast<device const char*>(w) + i);
-        const float s = scales[i / kQuantBlock];
+        const float s = float(scales[i / kQuantBlock]);
         lo = float4(p[0]) * s;
         hi = float4(p[1]) * s;
     } else {  // kQ4: one 32-bit load holds 8 nibbles; weight i + j is bits 4j..4j+3
         const uint packed = static_cast<device const uint*>(w)[i / 8];
-        const float s = scales[i / kQuantBlock];
+        const float s = float(scales[i / kQuantBlock]);
         lo = (float4(packed & 15, (packed >> 4) & 15, (packed >> 8) & 15, (packed >> 12) & 15) - 8.0f) * s;
         hi = (float4((packed >> 16) & 15, (packed >> 20) & 15, (packed >> 24) & 15, packed >> 28) - 8.0f) * s;
     }
@@ -43,7 +43,7 @@ inline void load8(device const void* w, device const float* scales, uint i, thre
 
 template <uint F>
 kernel void gemv_handwritten(device float* y [[buffer(0)]], device const float* x [[buffer(1)]],
-                             device const void* w [[buffer(2)]], device const float* scales [[buffer(3)]],
+                             device const void* w [[buffer(2)]], device const bfloat* scales [[buffer(3)]],
                              constant int& n [[buffer(4)]], constant int& k [[buffer(5)]],
                              uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
@@ -64,11 +64,11 @@ kernel void gemv_handwritten(device float* y [[buffer(0)]], device const float* 
     if (tid == 0) y[row] = acc;
 }
 
-#define GEMV_INSTANTIATE(F, NAME)                                                                               \
-    template [[host_name(NAME)]] kernel void gemv_handwritten<F>(                                               \
-        device float* y [[buffer(0)]], device const float* x [[buffer(1)]], device const void* w [[buffer(2)]], \
-        device const float* scales [[buffer(3)]], constant int& n [[buffer(4)]], constant int& k [[buffer(5)]], \
-        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                    \
+#define GEMV_INSTANTIATE(F, NAME)                                                                                \
+    template [[host_name(NAME)]] kernel void gemv_handwritten<F>(                                                \
+        device float* y [[buffer(0)]], device const float* x [[buffer(1)]], device const void* w [[buffer(2)]],  \
+        device const bfloat* scales [[buffer(3)]], constant int& n [[buffer(4)]], constant int& k [[buffer(5)]], \
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);
 GEMV_INSTANTIATE(kF32, "gemv_handwritten_f32")
 GEMV_INSTANTIATE(kBf16, "gemv_handwritten_bf16")

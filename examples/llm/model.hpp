@@ -35,6 +35,7 @@ struct Qwen3 {
     static constexpr bool kQkNorm = true;
     static constexpr int kLayers = 28;
     static constexpr int kVocab = 151936;
+    static constexpr int kMaxContext = 40960;  // max_position_embeddings
     static std::vector<double> rope_frequencies() { return k::rope_frequencies(1e6, kHeadDim); }
 
     static constexpr const char* kTextStart = "";  // before any prompt
@@ -42,6 +43,16 @@ struct Qwen3 {
     static constexpr const char* kChatAfter =
         "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";  // no thinking
     static constexpr std::array kEnd{151645, 151643};                  // <|im_end|>, <|endoftext|>
+};
+
+// Qwen/Qwen3-8B: the same model, larger, with an lm_head of its own.
+struct Qwen3_8B : Qwen3 {
+    static constexpr const char* kName = "Qwen3-8B";
+    static constexpr int kModel = 4096;
+    static constexpr int kHeads = 32;
+    static constexpr int kInter = 12288;
+    static constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;
+    static constexpr int kLayers = 36;
 };
 
 // meta-llama/Llama-3.2-1B-Instruct
@@ -57,6 +68,7 @@ struct Llama32 {
     static constexpr bool kQkNorm = false;
     static constexpr int kLayers = 16;
     static constexpr int kVocab = 128256;
+    static constexpr int kMaxContext = 131072;
 
     // rope_scaling "llama3": pairs that take more than 8192 positions per turn rotate 32 times slower, those under 2048
     // are unchanged, and the ones between are blended. That's how a model first trained on 8192 positions takes more.
@@ -80,15 +92,16 @@ struct Llama32 {
 // Call run<Model>() for the model whose embedding table the checkpoint in `dir` holds.
 template <class Run>
 std::expected<int, std::string> with_model(const std::string& dir, Run&& run) {
-    auto st = SafeTensors::open(dir + "/model.safetensors");
+    auto st = SafeTensors::open(dir);
     if (!st) return std::unexpected(st.error());
     const auto* table = st->find("model.embed_tokens.weight");
     auto is = [&]<class S> {
         return table && table->shape == std::vector<std::size_t>{std::size_t(S::kVocab), std::size_t(S::kModel)};
     };
     if (is.template operator()<Qwen3>()) return run.template operator()<Qwen3>();
+    if (is.template operator()<Qwen3_8B>()) return run.template operator()<Qwen3_8B>();
     if (is.template operator()<Llama32>()) return run.template operator()<Llama32>();
-    return std::unexpected(dir + ": not a model this example knows (Qwen3-0.6B or Llama 3.2 1B)");
+    return std::unexpected(dir + ": not a model this example knows (Qwen3-0.6B, Qwen3-8B or Llama 3.2 1B)");
 }
 
 // One layer's weights as stored in the checkpoint (row-major [out, in] matrices, as float).
@@ -131,11 +144,12 @@ void upload_layer(const Device& dev, const Buffers& b, const LayerWeights& l, co
 template <class S, k::Format F, k::Precision KV, class Device>
 using Model = decltype(k::make_decode_model<F, S, KV>(std::declval<const Device&>(), 1, 1, 1));
 
-// Load the checkpoint (model.safetensors in `dir`) into a decode model in format F with room for max_tokens tokens,
-// with KV caches in precision KV.
+// Load the checkpoint in `dir` into a decode model in format F with room for max_tokens tokens and KV caches of max_len
+// positions, a multiple of 32, in precision KV.
 template <class S, k::Format F, k::Precision KV = k::Precision::f32, class Device>
-std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, const std::string& dir, int max_tokens) {
-    auto st = SafeTensors::open(dir + "/model.safetensors");
+std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, const std::string& dir, int max_tokens,
+                                                         int max_len = k::kDecodeMaxLen) {
+    auto st = SafeTensors::open(dir);
     if (!st) return std::unexpected(st.error());
     using Dims = std::vector<std::size_t>;
     const std::size_t d = S::kModel, q = S::kHeads * S::kHeadDim, kv = S::kKvHeads * S::kHeadDim, hd = S::kHeadDim;
@@ -151,8 +165,8 @@ std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, cons
 
     auto qk_norm = [&](const std::string& name) { return S::kQkNorm ? read(name, {hd}) : std::vector<float>(); };
 
-    auto m = k::make_decode_model<F, S, KV>(dev, S::kLayers, S::kVocab, max_tokens);
-    const k::RopeTables rope = k::rope_tables(S::rope_frequencies(), k::kDecodeMaxLen);
+    auto m = k::make_decode_model<F, S, KV>(dev, S::kLayers, S::kVocab, max_tokens, max_len);
+    const k::RopeTables rope = k::rope_tables(S::rope_frequencies(), max_len);
     for (int i = 0; i < S::kLayers; ++i) {
         const std::string p = "model.layers." + std::to_string(i) + ".";
         LayerWeights l{
@@ -167,6 +181,10 @@ std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, cons
     }
     const Dims table{std::size_t(S::kVocab), d};
     upload_matrix<F>(dev, m.embedding, read("model.embed_tokens.weight", table));
+    if (st->find("lm_head.weight")) {
+        m.lm_head = k::make_decode_weights<F>(dev, std::size_t(S::kVocab), d);
+        upload_matrix<F>(dev, *m.lm_head, read("lm_head.weight", table));
+    }
     dev.upload(m.final_norm, read("model.norm.weight", {d}));
     if (!err.empty()) return std::unexpected(err);
     return m;

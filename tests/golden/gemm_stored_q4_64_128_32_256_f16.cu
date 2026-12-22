@@ -39,12 +39,13 @@ __device__ __forceinline__ u32 plgpu_pair(const __half& lo, const __half& hi) {
   return u32(*(const unsigned short*)&lo) | (u32(*(const unsigned short*)&hi) << 16u);
 }
 // w: bytes, four per word
+// scales: bf16, two per word
 
 extern "C" __global__ void __launch_bounds__(256)
 gemm_stored_q4_64_128_32_256_f16(f32* c,
                                  const __half* a,
                                  const u32* w,
-                                 const f32* scales,
+                                 const u32* scales,
                                  const i32 n,
                                  const i32 k) {
   const uint3 program = make_uint3(blockIdx.x, blockIdx.y, blockIdx.z);
@@ -70,60 +71,61 @@ gemm_stored_q4_64_128_32_256_f16(f32* c,
       const u32 v11 = v10 + u32(v4);
       const u32 v12 = v11 + v8;
       const u32 v13 = v12 / u32(32);
-      const f32 v14 = scales[v13];
-      const u32 v15 = v12 / u32(2);
-      const i32 v16 = i32((w[v15 / 4u + 0u] >> 0u) & 0xffu);
-      const u32 v17 = v15 + u32(1);
-      const i32 v18 = i32((w[v15 / 4u + 0u] >> 8u) & 0xffu);
-      const u32 v19 = v15 + u32(2);
-      const i32 v20 = i32((w[v15 / 4u + 0u] >> 16u) & 0xffu);
-      const u32 v21 = v15 + u32(3);
-      const i32 v22 = i32((w[v15 / 4u + 0u] >> 24u) & 0xffu);
-      const i32 v23 = v16 & 15;
-      const f32 v24 = f32(v23);
-      const f32 v25 = v24 - 8.0f;
-      const f32 v26 = v25 * v14;
-      const i32 v27 = v16 >> u32(4);
-      const f32 v28 = f32(v27);
-      const f32 v29 = v28 - 8.0f;
-      const f32 v30 = v29 * v14;
-      const i32 v31 = v18 & 15;
-      const f32 v32 = f32(v31);
-      const f32 v33 = v32 - 8.0f;
-      const f32 v34 = v33 * v14;
-      const i32 v35 = v18 >> u32(4);
-      const f32 v36 = f32(v35);
-      const f32 v37 = v36 - 8.0f;
-      const f32 v38 = v37 * v14;
-      const i32 v39 = v20 & 15;
-      const f32 v40 = f32(v39);
-      const f32 v41 = v40 - 8.0f;
-      const f32 v42 = v41 * v14;
-      const i32 v43 = v20 >> u32(4);
-      const f32 v44 = f32(v43);
-      const f32 v45 = v44 - 8.0f;
-      const f32 v46 = v45 * v14;
-      const i32 v47 = v22 & 15;
-      const f32 v48 = f32(v47);
-      const f32 v49 = v48 - 8.0f;
-      const f32 v50 = v49 * v14;
-      const i32 v51 = v22 >> u32(4);
-      const f32 v52 = f32(v51);
-      const f32 v53 = v52 - 8.0f;
-      const f32 v54 = v53 * v14;
-      const f32 v55 = __half2float(__float2half_rn(v26));
-      const f32 v56 = __half2float(__float2half_rn(v30));
-      const f32 v57 = __half2float(__float2half_rn(v34));
-      const f32 v58 = __half2float(__float2half_rn(v38));
-      const f32 v59 = __half2float(__float2half_rn(v42));
-      const f32 v60 = __half2float(__float2half_rn(v46));
-      const f32 v61 = __half2float(__float2half_rn(v50));
-      const f32 v62 = __half2float(__float2half_rn(v54));
-      *(uint4*)&v6[(si % 32u / 8u * 128u + si / 32u) * 8u] = make_uint4(plgpu_pair(__float2half_rn(v26), __float2half_rn(v30)), plgpu_pair(__float2half_rn(v34), __float2half_rn(v38)), plgpu_pair(__float2half_rn(v42), __float2half_rn(v46)), plgpu_pair(__float2half_rn(v50), __float2half_rn(v54)));
+      const f32 v14 = as_float(((scales[v13 / 2u] >> ((v13 % 2u) * 16u)) & 0xffffu) << 16u);
+      const f32 v15 = v14;
+      const u32 v16 = v12 / u32(2);
+      const i32 v17 = i32((w[v16 / 4u + 0u] >> 0u) & 0xffu);
+      const u32 v18 = v16 + u32(1);
+      const i32 v19 = i32((w[v16 / 4u + 0u] >> 8u) & 0xffu);
+      const u32 v20 = v16 + u32(2);
+      const i32 v21 = i32((w[v16 / 4u + 0u] >> 16u) & 0xffu);
+      const u32 v22 = v16 + u32(3);
+      const i32 v23 = i32((w[v16 / 4u + 0u] >> 24u) & 0xffu);
+      const i32 v24 = v17 & 15;
+      const f32 v25 = f32(v24);
+      const f32 v26 = v25 - 8.0f;
+      const f32 v27 = v26 * v15;
+      const i32 v28 = v17 >> u32(4);
+      const f32 v29 = f32(v28);
+      const f32 v30 = v29 - 8.0f;
+      const f32 v31 = v30 * v15;
+      const i32 v32 = v19 & 15;
+      const f32 v33 = f32(v32);
+      const f32 v34 = v33 - 8.0f;
+      const f32 v35 = v34 * v15;
+      const i32 v36 = v19 >> u32(4);
+      const f32 v37 = f32(v36);
+      const f32 v38 = v37 - 8.0f;
+      const f32 v39 = v38 * v15;
+      const i32 v40 = v21 & 15;
+      const f32 v41 = f32(v40);
+      const f32 v42 = v41 - 8.0f;
+      const f32 v43 = v42 * v15;
+      const i32 v44 = v21 >> u32(4);
+      const f32 v45 = f32(v44);
+      const f32 v46 = v45 - 8.0f;
+      const f32 v47 = v46 * v15;
+      const i32 v48 = v23 & 15;
+      const f32 v49 = f32(v48);
+      const f32 v50 = v49 - 8.0f;
+      const f32 v51 = v50 * v15;
+      const i32 v52 = v23 >> u32(4);
+      const f32 v53 = f32(v52);
+      const f32 v54 = v53 - 8.0f;
+      const f32 v55 = v54 * v15;
+      const f32 v56 = __half2float(__float2half_rn(v27));
+      const f32 v57 = __half2float(__float2half_rn(v31));
+      const f32 v58 = __half2float(__float2half_rn(v35));
+      const f32 v59 = __half2float(__float2half_rn(v39));
+      const f32 v60 = __half2float(__float2half_rn(v43));
+      const f32 v61 = __half2float(__float2half_rn(v47));
+      const f32 v62 = __half2float(__float2half_rn(v51));
+      const f32 v63 = __half2float(__float2half_rn(v55));
+      *(uint4*)&v6[(si % 32u / 8u * 128u + si / 32u) * 8u] = make_uint4(plgpu_pair(__float2half_rn(v27), __float2half_rn(v31)), plgpu_pair(__float2half_rn(v35), __float2half_rn(v39)), plgpu_pair(__float2half_rn(v43), __float2half_rn(v47)), plgpu_pair(__float2half_rn(v51), __float2half_rn(v55)));
     }
     __syncthreads();
-    f32 v63[32];
-    v63[0] = v3[0]; v63[1] = v3[1]; v63[2] = v3[2]; v63[3] = v3[3]; v63[4] = v3[4]; v63[5] = v3[5]; v63[6] = v3[6]; v63[7] = v3[7]; v63[8] = v3[8]; v63[9] = v3[9]; v63[10] = v3[10]; v63[11] = v3[11]; v63[12] = v3[12]; v63[13] = v3[13]; v63[14] = v3[14]; v63[15] = v3[15]; v63[16] = v3[16]; v63[17] = v3[17]; v63[18] = v3[18]; v63[19] = v3[19]; v63[20] = v3[20]; v63[21] = v3[21]; v63[22] = v3[22]; v63[23] = v3[23]; v63[24] = v3[24]; v63[25] = v3[25]; v63[26] = v3[26]; v63[27] = v3[27]; v63[28] = v3[28]; v63[29] = v3[29]; v63[30] = v3[30]; v63[31] = v3[31];
+    f32 v64[32];
+    v64[0] = v3[0]; v64[1] = v3[1]; v64[2] = v3[2]; v64[3] = v3[3]; v64[4] = v3[4]; v64[5] = v3[5]; v64[6] = v3[6]; v64[7] = v3[7]; v64[8] = v3[8]; v64[9] = v3[9]; v64[10] = v3[10]; v64[11] = v3[11]; v64[12] = v3[12]; v64[13] = v3[13]; v64[14] = v3[14]; v64[15] = v3[15]; v64[16] = v3[16]; v64[17] = v3[17]; v64[18] = v3[18]; v64[19] = v3[19]; v64[20] = v3[20]; v64[21] = v3[21]; v64[22] = v3[22]; v64[23] = v3[23]; v64[24] = v3[24]; v64[25] = v3[25]; v64[26] = v3[26]; v64[27] = v3[27]; v64[28] = v3[28]; v64[29] = v3[29]; v64[30] = v3[30]; v64[31] = v3[31];
     #pragma unroll
     for (u32 kk = 0u; kk < 32u; kk += 8u) {
       const u32 plgpu_a0 = *(const u32*)&v5[((tid / 128u) * 32u + 0u + tid % 32u / 4u) * 8u + kk * 64u + tid % 4u * 2u];
@@ -134,16 +136,16 @@ gemm_stored_q4_64_128_32_256_f16(f32* c,
       const u32 plgpu_b1 = *(const u32*)&v6[((tid / 32u % 4u) * 32u + 8u + tid % 32u / 4u) * 8u + kk * 128u + tid % 4u * 2u];
       const u32 plgpu_b2 = *(const u32*)&v6[((tid / 32u % 4u) * 32u + 16u + tid % 32u / 4u) * 8u + kk * 128u + tid % 4u * 2u];
       const u32 plgpu_b3 = *(const u32*)&v6[((tid / 32u % 4u) * 32u + 24u + tid % 32u / 4u) * 8u + kk * 128u + tid % 4u * 2u];
-      plgpu_mma(&v63[0], plgpu_a0, plgpu_a1, plgpu_b0);
-      plgpu_mma(&v63[4], plgpu_a0, plgpu_a1, plgpu_b1);
-      plgpu_mma(&v63[8], plgpu_a0, plgpu_a1, plgpu_b2);
-      plgpu_mma(&v63[12], plgpu_a0, plgpu_a1, plgpu_b3);
-      plgpu_mma(&v63[16], plgpu_a2, plgpu_a3, plgpu_b0);
-      plgpu_mma(&v63[20], plgpu_a2, plgpu_a3, plgpu_b1);
-      plgpu_mma(&v63[24], plgpu_a2, plgpu_a3, plgpu_b2);
-      plgpu_mma(&v63[28], plgpu_a2, plgpu_a3, plgpu_b3);
+      plgpu_mma(&v64[0], plgpu_a0, plgpu_a1, plgpu_b0);
+      plgpu_mma(&v64[4], plgpu_a0, plgpu_a1, plgpu_b1);
+      plgpu_mma(&v64[8], plgpu_a0, plgpu_a1, plgpu_b2);
+      plgpu_mma(&v64[12], plgpu_a0, plgpu_a1, plgpu_b3);
+      plgpu_mma(&v64[16], plgpu_a2, plgpu_a3, plgpu_b0);
+      plgpu_mma(&v64[20], plgpu_a2, plgpu_a3, plgpu_b1);
+      plgpu_mma(&v64[24], plgpu_a2, plgpu_a3, plgpu_b2);
+      plgpu_mma(&v64[28], plgpu_a2, plgpu_a3, plgpu_b3);
     }
-    v3[0] = v63[0]; v3[1] = v63[1]; v3[2] = v63[2]; v3[3] = v63[3]; v3[4] = v63[4]; v3[5] = v63[5]; v3[6] = v63[6]; v3[7] = v63[7]; v3[8] = v63[8]; v3[9] = v63[9]; v3[10] = v63[10]; v3[11] = v63[11]; v3[12] = v63[12]; v3[13] = v63[13]; v3[14] = v63[14]; v3[15] = v63[15]; v3[16] = v63[16]; v3[17] = v63[17]; v3[18] = v63[18]; v3[19] = v63[19]; v3[20] = v63[20]; v3[21] = v63[21]; v3[22] = v63[22]; v3[23] = v63[23]; v3[24] = v63[24]; v3[25] = v63[25]; v3[26] = v63[26]; v3[27] = v63[27]; v3[28] = v63[28]; v3[29] = v63[29]; v3[30] = v63[30]; v3[31] = v63[31];
+    v3[0] = v64[0]; v3[1] = v64[1]; v3[2] = v64[2]; v3[3] = v64[3]; v3[4] = v64[4]; v3[5] = v64[5]; v3[6] = v64[6]; v3[7] = v64[7]; v3[8] = v64[8]; v3[9] = v64[9]; v3[10] = v64[10]; v3[11] = v64[11]; v3[12] = v64[12]; v3[13] = v64[13]; v3[14] = v64[14]; v3[15] = v64[15]; v3[16] = v64[16]; v3[17] = v64[17]; v3[18] = v64[18]; v3[19] = v64[19]; v3[20] = v64[20]; v3[21] = v64[21]; v3[22] = v64[22]; v3[23] = v64[23]; v3[24] = v64[24]; v3[25] = v64[25]; v3[26] = v64[26]; v3[27] = v64[27]; v3[28] = v64[28]; v3[29] = v64[29]; v3[30] = v64[30]; v3[31] = v64[31];
   }
   c[(v0 + (tid / 128u) * 32u + 0u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 0u + tid % 4u * 2u] = v3[0]; c[(v0 + (tid / 128u) * 32u + 0u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 1u + tid % 4u * 2u] = v3[1]; c[(v0 + (tid / 128u) * 32u + 8u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 0u + tid % 4u * 2u] = v3[2]; c[(v0 + (tid / 128u) * 32u + 8u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 1u + tid % 4u * 2u] = v3[3];
   c[(v0 + (tid / 128u) * 32u + 0u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 8u + tid % 4u * 2u] = v3[4]; c[(v0 + (tid / 128u) * 32u + 0u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 9u + tid % 4u * 2u] = v3[5]; c[(v0 + (tid / 128u) * 32u + 8u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 8u + tid % 4u * 2u] = v3[6]; c[(v0 + (tid / 128u) * 32u + 8u + tid % 32u / 4u) * u32(n) + v1 + (tid / 32u % 4u) * 32u + 9u + tid % 4u * 2u] = v3[7];

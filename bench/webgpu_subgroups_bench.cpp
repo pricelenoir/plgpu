@@ -118,12 +118,14 @@ int main() {
         struct S {
             wr::Kernel<k::gemv<F>> kernel;
             wr::TypedBuffer<k::storage_t<F>> w;
-            wr::TypedBuffer<float> scales, x, y;
+            wr::TypedBuffer<k::scale_t> scales;
+            wr::TypedBuffer<float> x, y;
         };
         PerDevice<S> st{[&](const wr::Device& d) {
             auto kernel = or_die(d.template load<k::gemv<F>>());
             S s{std::move(kernel), d.template buffer<k::storage_t<F>>(h.w.size()),
-                d.template buffer<float>(h.scales.size()), d.template buffer<float>(kk), d.template buffer<float>(n)};
+                d.template buffer<k::scale_t>(h.scales.size()), d.template buffer<float>(kk),
+                d.template buffer<float>(n)};
             d.upload(s.w, h.w);
             d.upload(s.scales, h.scales);
             d.upload(s.x, xs);

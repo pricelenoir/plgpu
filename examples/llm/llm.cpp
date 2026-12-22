@@ -1,4 +1,4 @@
-// Generate text with Qwen3-0.6B or Llama 3.2 1B on plgpu's kernels.
+// Generate text with Qwen3-0.6B, Qwen3-8B or Llama 3.2 1B on plgpu's kernels.
 //
 //   llm <model dir> "prompt" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
 //       [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] [--no-prefill] [--warmup]
@@ -6,16 +6,16 @@
 // The backends are the ones this build has; the default is the first of them.
 // The default format is q8: q4 is faster and takes half the memory, but gets more answers wrong.
 //
-// <model dir> holds Hugging Face's files: model.safetensors and tokenizer.json. The prompt is sent as a user message in
-// the model's chat format, Qwen3 with thinking off (--raw: fed as is). Generation stops at the model's end token or
-// after N tokens (default 200). It always takes the likeliest token, unless --temperature is given (0.7 is a usual
-// value; higher is more varied): then it draws from the K likeliest (default 40, at most 64), cut to the fewest whose
-// probabilities reach P (default 0.95). The seed is printed, and --seed repeats a run. Each token runs on the GPU:
-// embedding, layers, lm_head and sampling, with up to D (default 4) tokens in flight. The prompt runs as one prefill
-// submission (GEMMs and flash attention), which also samples the first token; --no-prefill runs it through the decode
-// step one token at a time instead. --ids prints the prompt's and the output's token ids (to compare with
-// tools/llm_reference.py). --warmup runs the prompt a few times untimed first, until the GPU's clocks are up; without
-// it, the prompt's time is a cold process's first GPU work.
+// <model dir> holds Hugging Face's files: tokenizer.json and the weights (.safetensors, one file or several). The
+// prompt is sent as a user message in the model's chat format, Qwen3 with thinking off (--raw: fed as is). Generation
+// stops at the model's end token or after N tokens (default 200). It always takes the likeliest token, unless
+// --temperature is given (0.7 is a usual value; higher is more varied): then it draws from the K likeliest (default 40,
+// at most 64), cut to the fewest whose probabilities reach P (default 0.95). The seed is printed, and --seed repeats a
+// run. Each token runs on the GPU: embedding, layers, lm_head and sampling, with up to D (default 4) tokens in flight.
+// The prompt runs as a prefill (GEMMs and flash attention), which also samples the first token; --no-prefill runs it
+// through the decode step one token at a time instead. --ids prints the prompt's and the output's token ids (to compare
+// with tools/llm_reference.py). --warmup runs the prompt a few times untimed first, until the GPU's clocks are up;
+// without it, the prompt's time is a cold process's first GPU work.
 #ifdef PLGPU_HAVE_METAL
 #include <plgpu/metal_runtime.hpp>
 #endif
@@ -74,12 +74,12 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
     const std::string text = S::kTextStart + (o.raw ? o.prompt : S::kChatBefore + o.prompt + S::kChatAfter);
     const std::vector<int> prompt = tok.encode(text);
     const int p = int(prompt.size());
-    if (p == 0 || p >= k::kDecodeMaxLen) {
-        std::println(stderr, "the prompt is {} tokens; it needs at least 1 and the context holds {}", p,
-                     k::kDecodeMaxLen);
+    if (p == 0 || p >= S::kMaxContext) {
+        std::println(stderr, "the prompt is {} tokens; it needs at least 1 and {} takes fewer than {}", p, S::kName,
+                     S::kMaxContext);
         return 1;
     }
-    const int max_tokens = p + std::min(o.tokens, k::kDecodeMaxLen - p);
+    const int max_tokens = p + std::min(o.tokens, S::kMaxContext - p);
     auto t0 = Clock::now();
     auto kernels = k::load_token_kernels<KernelT, F, S, kP.kv_cache>(dev);
     if (!kernels) {
@@ -91,7 +91,7 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
         std::println(stderr, "kernel load failed: {}", prefill_kernels.error());
         return 1;
     }
-    auto model = llm::load<S, F, kP.kv_cache>(dev, o.dir, max_tokens);
+    auto model = llm::load<S, F, kP.kv_cache>(dev, o.dir, max_tokens, k::prefill_rows(max_tokens));
     if (!model) {
         std::println(stderr, "{}", model.error());
         return 1;
@@ -115,22 +115,13 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
             [&](auto& batch) { return k::encode_token<F>(batch, *kernels, *model, t, t, t >= p - 1); }));
     };
 
-    // Prefill activations and f32 weight scratch (~180 MB for a full context): setup, like the model, so not timed.
-    auto buffers = k::make_prefill_buffers<S, kP>(dev, o.prefill ? p : 1);
+    // Prefill activations and weight scratch: setup, like the model, so not timed.
+    std::optional buffers = k::make_prefill_buffers<S, kP>(dev, o.prefill ? p : 1);
     // Writes the caches and tokens[p] the same way each time, so a warm-up run changes nothing.
     auto run_prompt = [&] {
         if (o.prefill) {
-            // The whole prompt in one submission; it also writes tokens[p], the first generated token.
-            auto batch = dev.batch();
-            if (auto e = k::encode_prefill<F>(batch, *prefill_kernels, *kernels, *model, buffers, p); !e) {
-                std::println(stderr, "prefill encode failed: {}", e.error());
-                return false;
-            }
-            if (auto e = batch.run(); !e) {
-                std::println(stderr, "prefill failed: {}", e.error());
-                return false;
-            }
-            return true;
+            // It also writes tokens[p], the first generated token.
+            return ok(k::run_prefill<F>(dev, *prefill_kernels, *kernels, *model, *buffers, p));
         }
         for (int t = 0; t < p - 1; ++t) {
             if (!submit(t)) return false;
@@ -143,6 +134,7 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
     t0 = Clock::now();
     if (!run_prompt()) return 1;
     const double prompt_s = seconds_since(t0);
+    buffers.reset();  // up to 0.3 MB per prompt token
 
     // Generate in chunks, reading the tokens back after each to print them and look for the end. The prefill has
     // already written tokens[p], so the first chunk may have nothing to submit.

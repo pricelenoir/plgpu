@@ -21,7 +21,7 @@ namespace plgpu_kernels {
 struct DequantQ4Args {
     plgpu::out<float> wf;       // [count] f32
     plgpu::in<std::uint8_t> w;  // [count / 2] q4 nibbles
-    plgpu::in<float> scales;    // [count / 32]
+    plgpu::in<scale_t> scales;  // [count / 32]
     plgpu::uniform<int> count;  // n * k
 };
 
@@ -55,7 +55,7 @@ struct GemmQ4ArgsT {
     plgpu::out<float> y;          // [m, n]
     plgpu::in<precision_t<P>> x;  // [m, k]
     plgpu::in<std::uint8_t> w;    // W [n, k] in q4 nibbles
-    plgpu::in<float> scales;      // [n * k / 32]
+    plgpu::in<scale_t> scales;    // [n * k / 32]
     plgpu::in<float> bias;        // [n]
     plgpu::uniform<int> n;
     plgpu::uniform<int> k;

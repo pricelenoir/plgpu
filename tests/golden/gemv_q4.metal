@@ -19,7 +19,7 @@ static float plgpu_sum(float v, threadgroup float* scratch, uint sg, uint lane) 
 kernel void gemv_q4(device float* y [[buffer(0)]],
                     device const float* x [[buffer(1)]],
                     device const uchar* w [[buffer(2)]],
-                    device const float* scales [[buffer(3)]],
+                    device const bfloat* scales [[buffer(3)]],
                     constant int& n [[buffer(4)]],
                     constant int& k [[buffer(5)]],
                     uint program [[threadgroup_position_in_grid]],
@@ -45,77 +45,84 @@ kernel void gemv_q4(device float* y [[buffer(0)]],
       }
     }
     uint v9[8]; for (uint e = 0; e < 8; ++e) v9[e] = v6[e] & 1;
-    uint v10[8]; for (uint e = 0; e < 8; ++e) v10[e] = v9[e] * 4;
-    int v11[8]; for (uint e = 0; e < 8; ++e) v11[e] = v8[e] >> v10[e];
-    int v12[8]; for (uint e = 0; e < 8; ++e) v12[e] = v11[e] & 15;
+    bool v10[8]; for (uint e = 0; e < 8; ++e) v10[e] = v9[e] == 0;
+    int v11[8]; for (uint e = 0; e < 8; ++e) v11[e] = v10[e] ? 15 : 240;
+    int v12[8]; for (uint e = 0; e < 8; ++e) v12[e] = v8[e] & v11[e];
     float v13[8]; for (uint e = 0; e < 8; ++e) v13[e] = float(v12[e]);
-    float v14[8]; for (uint e = 0; e < 8; ++e) v14[e] = v13[e] - 8.0f;
-    uint v15[8]; for (uint e = 0; e < 8; ++e) v15[e] = v6[e] / 32;
-    float v16[8];  // vector loads: contiguous index / 32
+    float v14[8]; for (uint e = 0; e < 8; ++e) v14[e] = v10[e] ? 1.0f : 0.0625f;
+    float v15[8]; for (uint e = 0; e < 8; ++e) v15[e] = v13[e] * v14[e];
+    float v16[8]; for (uint e = 0; e < 8; ++e) v16[e] = v15[e] - 8.0f;
+    uint v17[8]; for (uint e = 0; e < 8; ++e) v17[e] = v6[e] / 32;
+    bfloat v18[8];  // vector loads: contiguous index / 32
     for (uint plgpu_ch = 0; plgpu_ch < 1; ++plgpu_ch) {
       if (v6[plgpu_ch * 8 + 0] % 8 == 0) {  // uniform: the same in every thread
-        const float plgpu_v0 = scales[v15[plgpu_ch * 8 + 0]];
-        for (uint e = 0; e < 8; ++e) v16[plgpu_ch * 8 + 0 + e] = plgpu_v0;
+        const bfloat plgpu_v0 = scales[v17[plgpu_ch * 8 + 0]];
+        for (uint e = 0; e < 8; ++e) v18[plgpu_ch * 8 + 0 + e] = plgpu_v0;
       } else {  // misaligned row start: one element at a time
-        for (uint e = 0; e < 8; ++e) v16[plgpu_ch * 8 + e] = scales[v15[plgpu_ch * 8 + e]];
+        for (uint e = 0; e < 8; ++e) v18[plgpu_ch * 8 + e] = scales[v17[plgpu_ch * 8 + e]];
       }
     }
-    float v17[8]; for (uint e = 0; e < 8; ++e) v17[e] = v14[e] * v16[e];
-    float v18[8];  // vector loads: contiguous index
+    float v19[8]; for (uint e = 0; e < 8; ++e) v19[e] = float(v18[e]);
+    float v20[8]; for (uint e = 0; e < 8; ++e) v20[e] = v16[e] * v19[e];
+    float v21[8];  // vector loads: contiguous index
     for (uint plgpu_ch = 0; plgpu_ch < 1; ++plgpu_ch) {
       const packed_float4 plgpu_v0 = *reinterpret_cast<device const packed_float4*>(&x[v5[plgpu_ch * 8 + 0]]);
       const packed_float4 plgpu_v1 = *reinterpret_cast<device const packed_float4*>(&x[v5[plgpu_ch * 8 + 4]]);
-      for (uint e = 0; e < 4; ++e) v18[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
-      for (uint e = 0; e < 4; ++e) v18[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
+      for (uint e = 0; e < 4; ++e) v21[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
+      for (uint e = 0; e < 4; ++e) v21[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
     }
-    float v19[8]; for (uint e = 0; e < 8; ++e) v19[e] = v17[e] * v18[e];
-    float v20[8]; for (uint e = 0; e < 8; ++e) v20[e] = v3[e] + v19[e];
-    for (uint e = 0; e < 8; ++e) v3[e] = v20[e];
+    float v22[8]; for (uint e = 0; e < 8; ++e) v22[e] = v20[e] * v21[e];
+    float v23[8]; for (uint e = 0; e < 8; ++e) v23[e] = v3[e] + v22[e];
+    for (uint e = 0; e < 8; ++e) v3[e] = v23[e];
   }
-  float v21[8]; for (uint e = 0; e < 8; ++e) v21[e] = v3[e];
-  for (int v22 = v2; v22 < k; v22 += 2048) {
-    uint v23[8]; for (uint e = 0; e < 8; ++e) v23[e] = v22 + (tid * 8 + e);
-    bool v24[8]; for (uint e = 0; e < 8; ++e) v24[e] = v23[e] < k;
-    uint v25[8]; for (uint e = 0; e < 8; ++e) v25[e] = v0 + v23[e];
-    uint v26[8]; for (uint e = 0; e < 8; ++e) v26[e] = v25[e] / 2;
-    const uchar v27 = uchar(0);
-    uchar v28[8]; for (uint e = 0; e < 8; ++e) v28[e] = v24[e] ? w[v26[e]] : v27;
-    uint v29[8]; for (uint e = 0; e < 8; ++e) v29[e] = v25[e] & 1;
-    uint v30[8]; for (uint e = 0; e < 8; ++e) v30[e] = v29[e] * 4;
-    int v31[8]; for (uint e = 0; e < 8; ++e) v31[e] = v28[e] >> v30[e];
-    int v32[8]; for (uint e = 0; e < 8; ++e) v32[e] = v31[e] & 15;
-    float v33[8]; for (uint e = 0; e < 8; ++e) v33[e] = float(v32[e]);
-    float v34[8]; for (uint e = 0; e < 8; ++e) v34[e] = v33[e] - 8.0f;
-    uint v35[8]; for (uint e = 0; e < 8; ++e) v35[e] = v25[e] / 32;
-    float v36[8]; for (uint e = 0; e < 8; ++e) v36[e] = v24[e] ? scales[v35[e]] : 0.0f;
-    float v37[8]; for (uint e = 0; e < 8; ++e) v37[e] = v34[e] * v36[e];
-    float v38[8];  // vector loads: contiguous index
+  float v24[8]; for (uint e = 0; e < 8; ++e) v24[e] = v3[e];
+  for (int v25 = v2; v25 < k; v25 += 2048) {
+    uint v26[8]; for (uint e = 0; e < 8; ++e) v26[e] = v25 + (tid * 8 + e);
+    bool v27[8]; for (uint e = 0; e < 8; ++e) v27[e] = v26[e] < k;
+    uint v28[8]; for (uint e = 0; e < 8; ++e) v28[e] = v0 + v26[e];
+    uint v29[8]; for (uint e = 0; e < 8; ++e) v29[e] = v28[e] / 2;
+    const uchar v30 = uchar(0);
+    uchar v31[8]; for (uint e = 0; e < 8; ++e) v31[e] = v27[e] ? w[v29[e]] : v30;
+    uint v32[8]; for (uint e = 0; e < 8; ++e) v32[e] = v28[e] & 1;
+    bool v33[8]; for (uint e = 0; e < 8; ++e) v33[e] = v32[e] == 0;
+    int v34[8]; for (uint e = 0; e < 8; ++e) v34[e] = v33[e] ? 15 : 240;
+    int v35[8]; for (uint e = 0; e < 8; ++e) v35[e] = v31[e] & v34[e];
+    float v36[8]; for (uint e = 0; e < 8; ++e) v36[e] = float(v35[e]);
+    float v37[8]; for (uint e = 0; e < 8; ++e) v37[e] = v33[e] ? 1.0f : 0.0625f;
+    float v38[8]; for (uint e = 0; e < 8; ++e) v38[e] = v36[e] * v37[e];
+    float v39[8]; for (uint e = 0; e < 8; ++e) v39[e] = v38[e] - 8.0f;
+    uint v40[8]; for (uint e = 0; e < 8; ++e) v40[e] = v28[e] / 32;
+    const bfloat v41 = bfloat(0.0f);
+    bfloat v42[8]; for (uint e = 0; e < 8; ++e) v42[e] = v27[e] ? scales[v40[e]] : v41;
+    float v43[8]; for (uint e = 0; e < 8; ++e) v43[e] = float(v42[e]);
+    float v44[8]; for (uint e = 0; e < 8; ++e) v44[e] = v39[e] * v43[e];
+    float v45[8];  // vector loads: contiguous index
     for (uint plgpu_ch = 0; plgpu_ch < 1; ++plgpu_ch) {
-      bool plgpu_all = true; for (uint e = 0; e < 8; ++e) plgpu_all = plgpu_all && v24[plgpu_ch * 8 + e];
+      bool plgpu_all = true; for (uint e = 0; e < 8; ++e) plgpu_all = plgpu_all && v27[plgpu_ch * 8 + e];
       if (plgpu_all) {  // the whole chunk is unmasked
-        const packed_float4 plgpu_v0 = *reinterpret_cast<device const packed_float4*>(&x[v23[plgpu_ch * 8 + 0]]);
-        const packed_float4 plgpu_v1 = *reinterpret_cast<device const packed_float4*>(&x[v23[plgpu_ch * 8 + 4]]);
-        for (uint e = 0; e < 4; ++e) v38[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
-        for (uint e = 0; e < 4; ++e) v38[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
+        const packed_float4 plgpu_v0 = *reinterpret_cast<device const packed_float4*>(&x[v26[plgpu_ch * 8 + 0]]);
+        const packed_float4 plgpu_v1 = *reinterpret_cast<device const packed_float4*>(&x[v26[plgpu_ch * 8 + 4]]);
+        for (uint e = 0; e < 4; ++e) v45[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
+        for (uint e = 0; e < 4; ++e) v45[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
       } else {  // the chunk straddles the mask: one element at a time
-        for (uint e = 0; e < 8; ++e) v38[plgpu_ch * 8 + e] = v24[plgpu_ch * 8 + e] ? x[v23[plgpu_ch * 8 + e]] : 0.0f;
+        for (uint e = 0; e < 8; ++e) v45[plgpu_ch * 8 + e] = v27[plgpu_ch * 8 + e] ? x[v26[plgpu_ch * 8 + e]] : 0.0f;
       }
     }
-    float v39[8]; for (uint e = 0; e < 8; ++e) v39[e] = v37[e] * v38[e];
-    float v40[8]; for (uint e = 0; e < 8; ++e) v40[e] = v21[e] + v39[e];
-    for (uint e = 0; e < 8; ++e) v21[e] = v40[e];
+    float v46[8]; for (uint e = 0; e < 8; ++e) v46[e] = v44[e] * v45[e];
+    float v47[8]; for (uint e = 0; e < 8; ++e) v47[e] = v24[e] + v46[e];
+    for (uint e = 0; e < 8; ++e) v24[e] = v47[e];
   }
-  float v41 = 0.0f;
-  for (uint e = 0; e < 8; ++e) v41 += v21[e];
-  v41 = plgpu_sum(v41, scratch, sg, lane);
-  if (tid == 0) y[program] = v41;
+  float v48 = 0.0f;
+  for (uint e = 0; e < 8; ++e) v48 += v24[e];
+  v48 = plgpu_sum(v48, scratch, sg, lane);
+  if (tid == 0) y[program] = v48;
 }
 
 // The _aligned specialization: dispatched when every int uniform is a multiple of 8.
 kernel void gemv_q4_aligned(device float* y [[buffer(0)]],
                             device const float* x [[buffer(1)]],
                             device const uchar* w [[buffer(2)]],
-                            device const float* scales [[buffer(3)]],
+                            device const bfloat* scales [[buffer(3)]],
                             constant int& n [[buffer(4)]],
                             constant int& k [[buffer(5)]],
                             uint program [[threadgroup_position_in_grid]],
@@ -137,64 +144,71 @@ kernel void gemv_q4_aligned(device float* y [[buffer(0)]],
       for (uint e = 0; e < 8; ++e) v8[plgpu_ch * 8 + 0 + e] = plgpu_v0[e / 2];
     }
     uint v9[8]; for (uint e = 0; e < 8; ++e) v9[e] = v6[e] & 1;
-    uint v10[8]; for (uint e = 0; e < 8; ++e) v10[e] = v9[e] * 4;
-    int v11[8]; for (uint e = 0; e < 8; ++e) v11[e] = v8[e] >> v10[e];
-    int v12[8]; for (uint e = 0; e < 8; ++e) v12[e] = v11[e] & 15;
+    bool v10[8]; for (uint e = 0; e < 8; ++e) v10[e] = v9[e] == 0;
+    int v11[8]; for (uint e = 0; e < 8; ++e) v11[e] = v10[e] ? 15 : 240;
+    int v12[8]; for (uint e = 0; e < 8; ++e) v12[e] = v8[e] & v11[e];
     float v13[8]; for (uint e = 0; e < 8; ++e) v13[e] = float(v12[e]);
-    float v14[8]; for (uint e = 0; e < 8; ++e) v14[e] = v13[e] - 8.0f;
-    uint v15[8]; for (uint e = 0; e < 8; ++e) v15[e] = v6[e] / 32;
-    float v16[8];  // vector loads: contiguous index / 32
+    float v14[8]; for (uint e = 0; e < 8; ++e) v14[e] = v10[e] ? 1.0f : 0.0625f;
+    float v15[8]; for (uint e = 0; e < 8; ++e) v15[e] = v13[e] * v14[e];
+    float v16[8]; for (uint e = 0; e < 8; ++e) v16[e] = v15[e] - 8.0f;
+    uint v17[8]; for (uint e = 0; e < 8; ++e) v17[e] = v6[e] / 32;
+    bfloat v18[8];  // vector loads: contiguous index / 32
     for (uint plgpu_ch = 0; plgpu_ch < 1; ++plgpu_ch) {
-      const float plgpu_v0 = scales[v15[plgpu_ch * 8 + 0]];
-      for (uint e = 0; e < 8; ++e) v16[plgpu_ch * 8 + 0 + e] = plgpu_v0;
+      const bfloat plgpu_v0 = scales[v17[plgpu_ch * 8 + 0]];
+      for (uint e = 0; e < 8; ++e) v18[plgpu_ch * 8 + 0 + e] = plgpu_v0;
     }
-    float v17[8]; for (uint e = 0; e < 8; ++e) v17[e] = v14[e] * v16[e];
-    float v18[8];  // vector loads: contiguous index
+    float v19[8]; for (uint e = 0; e < 8; ++e) v19[e] = float(v18[e]);
+    float v20[8]; for (uint e = 0; e < 8; ++e) v20[e] = v16[e] * v19[e];
+    float v21[8];  // vector loads: contiguous index
     for (uint plgpu_ch = 0; plgpu_ch < 1; ++plgpu_ch) {
       const packed_float4 plgpu_v0 = *reinterpret_cast<device const packed_float4*>(&x[v5[plgpu_ch * 8 + 0]]);
       const packed_float4 plgpu_v1 = *reinterpret_cast<device const packed_float4*>(&x[v5[plgpu_ch * 8 + 4]]);
-      for (uint e = 0; e < 4; ++e) v18[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
-      for (uint e = 0; e < 4; ++e) v18[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
+      for (uint e = 0; e < 4; ++e) v21[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
+      for (uint e = 0; e < 4; ++e) v21[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
     }
-    float v19[8]; for (uint e = 0; e < 8; ++e) v19[e] = v17[e] * v18[e];
-    float v20[8]; for (uint e = 0; e < 8; ++e) v20[e] = v3[e] + v19[e];
-    for (uint e = 0; e < 8; ++e) v3[e] = v20[e];
+    float v22[8]; for (uint e = 0; e < 8; ++e) v22[e] = v20[e] * v21[e];
+    float v23[8]; for (uint e = 0; e < 8; ++e) v23[e] = v3[e] + v22[e];
+    for (uint e = 0; e < 8; ++e) v3[e] = v23[e];
   }
-  float v21[8]; for (uint e = 0; e < 8; ++e) v21[e] = v3[e];
-  for (int v22 = v2; v22 < (k & ~7); v22 += 2048) {
-    uint v23[8]; for (uint e = 0; e < 8; ++e) v23[e] = v22 + (tid * 8 + e);
-    bool v24[8]; for (uint e = 0; e < 8; ++e) v24[e] = v23[e] < (k & ~7);
-    uint v25[8]; for (uint e = 0; e < 8; ++e) v25[e] = v0 + v23[e];
-    uint v26[8]; for (uint e = 0; e < 8; ++e) v26[e] = v25[e] / 2;
-    const uchar v27 = uchar(0);
-    uchar v28[8]; for (uint e = 0; e < 8; ++e) v28[e] = v24[e] ? w[v26[e]] : v27;
-    uint v29[8]; for (uint e = 0; e < 8; ++e) v29[e] = v25[e] & 1;
-    uint v30[8]; for (uint e = 0; e < 8; ++e) v30[e] = v29[e] * 4;
-    int v31[8]; for (uint e = 0; e < 8; ++e) v31[e] = v28[e] >> v30[e];
-    int v32[8]; for (uint e = 0; e < 8; ++e) v32[e] = v31[e] & 15;
-    float v33[8]; for (uint e = 0; e < 8; ++e) v33[e] = float(v32[e]);
-    float v34[8]; for (uint e = 0; e < 8; ++e) v34[e] = v33[e] - 8.0f;
-    uint v35[8]; for (uint e = 0; e < 8; ++e) v35[e] = v25[e] / 32;
-    float v36[8]; for (uint e = 0; e < 8; ++e) v36[e] = v24[e] ? scales[v35[e]] : 0.0f;
-    float v37[8]; for (uint e = 0; e < 8; ++e) v37[e] = v34[e] * v36[e];
-    float v38[8];  // vector loads: contiguous index
+  float v24[8]; for (uint e = 0; e < 8; ++e) v24[e] = v3[e];
+  for (int v25 = v2; v25 < (k & ~7); v25 += 2048) {
+    uint v26[8]; for (uint e = 0; e < 8; ++e) v26[e] = v25 + (tid * 8 + e);
+    bool v27[8]; for (uint e = 0; e < 8; ++e) v27[e] = v26[e] < (k & ~7);
+    uint v28[8]; for (uint e = 0; e < 8; ++e) v28[e] = v0 + v26[e];
+    uint v29[8]; for (uint e = 0; e < 8; ++e) v29[e] = v28[e] / 2;
+    const uchar v30 = uchar(0);
+    uchar v31[8]; for (uint e = 0; e < 8; ++e) v31[e] = v27[e] ? w[v29[e]] : v30;
+    uint v32[8]; for (uint e = 0; e < 8; ++e) v32[e] = v28[e] & 1;
+    bool v33[8]; for (uint e = 0; e < 8; ++e) v33[e] = v32[e] == 0;
+    int v34[8]; for (uint e = 0; e < 8; ++e) v34[e] = v33[e] ? 15 : 240;
+    int v35[8]; for (uint e = 0; e < 8; ++e) v35[e] = v31[e] & v34[e];
+    float v36[8]; for (uint e = 0; e < 8; ++e) v36[e] = float(v35[e]);
+    float v37[8]; for (uint e = 0; e < 8; ++e) v37[e] = v33[e] ? 1.0f : 0.0625f;
+    float v38[8]; for (uint e = 0; e < 8; ++e) v38[e] = v36[e] * v37[e];
+    float v39[8]; for (uint e = 0; e < 8; ++e) v39[e] = v38[e] - 8.0f;
+    uint v40[8]; for (uint e = 0; e < 8; ++e) v40[e] = v28[e] / 32;
+    const bfloat v41 = bfloat(0.0f);
+    bfloat v42[8]; for (uint e = 0; e < 8; ++e) v42[e] = v27[e] ? scales[v40[e]] : v41;
+    float v43[8]; for (uint e = 0; e < 8; ++e) v43[e] = float(v42[e]);
+    float v44[8]; for (uint e = 0; e < 8; ++e) v44[e] = v39[e] * v43[e];
+    float v45[8];  // vector loads: contiguous index
     for (uint plgpu_ch = 0; plgpu_ch < 1; ++plgpu_ch) {
-      bool plgpu_all = true; for (uint e = 0; e < 8; ++e) plgpu_all = plgpu_all && v24[plgpu_ch * 8 + e];
+      bool plgpu_all = true; for (uint e = 0; e < 8; ++e) plgpu_all = plgpu_all && v27[plgpu_ch * 8 + e];
       if (plgpu_all) {  // the whole chunk is unmasked
-        const packed_float4 plgpu_v0 = *reinterpret_cast<device const packed_float4*>(&x[v23[plgpu_ch * 8 + 0]]);
-        const packed_float4 plgpu_v1 = *reinterpret_cast<device const packed_float4*>(&x[v23[plgpu_ch * 8 + 4]]);
-        for (uint e = 0; e < 4; ++e) v38[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
-        for (uint e = 0; e < 4; ++e) v38[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
+        const packed_float4 plgpu_v0 = *reinterpret_cast<device const packed_float4*>(&x[v26[plgpu_ch * 8 + 0]]);
+        const packed_float4 plgpu_v1 = *reinterpret_cast<device const packed_float4*>(&x[v26[plgpu_ch * 8 + 4]]);
+        for (uint e = 0; e < 4; ++e) v45[plgpu_ch * 8 + 0 + e] = plgpu_v0[e];
+        for (uint e = 0; e < 4; ++e) v45[plgpu_ch * 8 + 4 + e] = plgpu_v1[e];
       } else {  // the chunk straddles the mask: one element at a time
-        for (uint e = 0; e < 8; ++e) v38[plgpu_ch * 8 + e] = v24[plgpu_ch * 8 + e] ? x[v23[plgpu_ch * 8 + e]] : 0.0f;
+        for (uint e = 0; e < 8; ++e) v45[plgpu_ch * 8 + e] = v27[plgpu_ch * 8 + e] ? x[v26[plgpu_ch * 8 + e]] : 0.0f;
       }
     }
-    float v39[8]; for (uint e = 0; e < 8; ++e) v39[e] = v37[e] * v38[e];
-    float v40[8]; for (uint e = 0; e < 8; ++e) v40[e] = v21[e] + v39[e];
-    for (uint e = 0; e < 8; ++e) v21[e] = v40[e];
+    float v46[8]; for (uint e = 0; e < 8; ++e) v46[e] = v44[e] * v45[e];
+    float v47[8]; for (uint e = 0; e < 8; ++e) v47[e] = v24[e] + v46[e];
+    for (uint e = 0; e < 8; ++e) v24[e] = v47[e];
   }
-  float v41 = 0.0f;
-  for (uint e = 0; e < 8; ++e) v41 += v21[e];
-  v41 = plgpu_sum(v41, scratch, sg, lane);
-  if (tid == 0) y[program] = v41;
+  float v48 = 0.0f;
+  for (uint e = 0; e < 8; ++e) v48 += v24[e];
+  v48 = plgpu_sum(v48, scratch, sg, lane);
+  if (tid == 0) y[program] = v48;
 }

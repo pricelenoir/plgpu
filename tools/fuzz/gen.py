@@ -198,6 +198,8 @@ class K:
         for c,nm in ((a,f'x{k}'),(b,f'y{k}')):
             o=s.pick(c.t,litp=0,f=lambda v:v.tile<=c.tile and not v.masked)
             if R.random()<.15 and a.t==b.t and a.tile==b.tile: res.append(f'y{k}' if nm[0]=='x' else f'x{k}')
+            elif c.t=='u' and not c.tile and R.random()<.7:  # the form the emitters sum once, after the loop
+                res.append(f"{nm} + sum({s.pick('u',litp=0,f=lambda v:v.tile and not v.masked).e})")
             elif c.t=='u': res.append(f'{nm} + {o.e}')
             else: res.append(f'({nm} - {o.e} % 1000) % 1000')
         s.lines.append(f'{s.ind}return std::tuple{{{res[0]}, {res[1]}}};'); s.ind=ind; s.lines.append(f'{ind}}});')

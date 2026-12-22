@@ -26,6 +26,62 @@ constexpr bool one_of(std::string_view name, std::initializer_list<std::string_v
     return false;
 }
 
+// Loop sums to reduce once, after the loop. A scalar carry that each step only adds a tile's sum to (c = c + sum(x),
+// read nowhere else in the loop) can keep a per-thread partial instead, in the sum node's variable. Float sums are
+// reassociated.
+struct DeferredSums {
+    std::vector<int> sum;        // carry -> its sum node, or -1
+    std::vector<int> loop;       // carry -> its loop_begin, or -1
+    std::vector<bool> replaced;  // a deferred sum, or the add and yield it replaces
+};
+// skip: nodes the shader doesn't have (host_only). None are deferred unless `enabled`.
+constexpr DeferredSums defer_sums(const Graph& g, const std::vector<bool>& skip, bool enabled) {
+    DeferredSums out{std::vector<int>(g.nodes.size(), -1), std::vector<int>(g.nodes.size(), -1),
+                     std::vector<bool>(g.nodes.size(), false)};
+    if (!enabled) return out;
+    std::vector<int> uses(g.nodes.size(), 0), loop_of(g.nodes.size(), -1), open;
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+        const Node& n = g.nodes[i];
+        if (skip[i]) continue;
+        for (int o : {n.a, n.b, n.c, n.d}) {
+            if (o >= 0 && !(n.op == Op::loop_end && o == n.a)) ++uses[static_cast<std::size_t>(o)];
+        }
+        if (n.op == Op::loop_begin) {
+            open.push_back(static_cast<int>(i));
+        } else if (n.op == Op::loop_end) {
+            open.pop_back();
+        } else if (!open.empty()) {
+            loop_of[i] = open.back();
+        }
+    }
+    for (std::size_t y = 0; y < g.nodes.size(); ++y) {
+        const Node& yield = g.nodes[y];
+        if (skip[y] || yield.op != Op::yield || loop_of[y] < 0) continue;
+        const int c = yield.a, add = yield.b, begin = loop_of[y];
+        const Node& carry = g.nodes[static_cast<std::size_t>(c)];
+        const Node& sum = g.nodes[static_cast<std::size_t>(add)];
+        if (carry.op != Op::carry || carry.size != 0 || sum.op != Op::add || sum.size != 0) continue;
+        const int s = sum.a == c ? sum.b : sum.b == c ? sum.a : -1;
+        if (s < 0 || g.nodes[static_cast<std::size_t>(s)].op != Op::reduce_sum) continue;
+        if (loop_of[static_cast<std::size_t>(s)] != begin) continue;  // a sum from before the loop is added as it is
+        if (uses[static_cast<std::size_t>(s)] != 1 || uses[static_cast<std::size_t>(add)] != 1) continue;
+        // Inside the loop (nested loops included), the carry is read only by the add and its own yield.
+        bool alone = true;
+        for (std::size_t j = static_cast<std::size_t>(begin) + 1; j < g.nodes.size(); ++j) {
+            const Node& m = g.nodes[j];
+            if (m.op == Op::loop_end && m.a == begin) break;
+            if (skip[j] || j == y || static_cast<int>(j) == add) continue;
+            for (int o : {m.a, m.b, m.c, m.d}) alone = alone && o != c;
+        }
+        if (!alone) continue;
+        out.sum[static_cast<std::size_t>(c)] = s;
+        out.loop[static_cast<std::size_t>(c)] = begin;
+        out.replaced[static_cast<std::size_t>(s)] = out.replaced[static_cast<std::size_t>(add)] = out.replaced[y] =
+            true;
+    }
+    return out;
+}
+
 // Names every emitter gives its own variables: plgpu_*, and v0, v1, ...
 constexpr bool is_emitter_name(std::string_view name) {
     if (name.starts_with("plgpu_")) return true;

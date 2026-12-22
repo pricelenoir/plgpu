@@ -93,13 +93,13 @@ void q4_gemm_section(const mr::Device& dev) {
     auto x = dev.buffer<float>(M * K), wf = dev.buffer<float>(std::size_t(N) * K), z = dev.buffer<float>(M * N);
     auto y = dev.buffer<float>(M * N), bias = dev.buffer<float>(N), wt = dev.buffer<float>(std::size_t(K) * N);
     auto wq = dev.buffer<std::uint8_t>(std::size_t(N) * K / 2);
-    auto scales = dev.buffer<float>(std::size_t(N) * K / 32);
+    auto scales = dev.buffer<plgpu_kernels::scale_t>(std::size_t(N) * K / 32);
     std::mt19937 rng(3);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     for (float& v : x.span()) v = dist(rng);
     for (float& v : wt.span()) v = dist(rng);
     for (auto& b : wq.span()) b = static_cast<std::uint8_t>(rng());
-    for (float& v : scales.span()) v = 0.01f * (1.0f + dist(rng));
+    for (auto& v : scales.span()) v = plgpu::bf16::from_float(0.01f * (1.0f + dist(rng)));
     auto xh = dev.buffer<plgpu::half>(M * K), wh = dev.buffer<plgpu::half>(std::size_t(N) * K);
     for (auto& v : xh.span()) v = plgpu::half::from_float(dist(rng));
     for (auto& v : wh.span()) v = plgpu::half::from_float(dist(rng));

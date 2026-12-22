@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <deque>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -77,49 +78,52 @@ inline std::vector<float> interleave_gate_up(const std::vector<float>& w, std::s
 }
 
 // One projection's weights, [out, in] in format F (values + per-32 scales).
-template <class WBuffer, class FBuffer>
+template <class WBuffer, class SBuffer>
 struct DecodeWeights {
     WBuffer w;
-    FBuffer scales;  // q8/q4 only
+    SBuffer scales;  // q8/q4 only
 };
 template <Format F, class Device>
 auto make_decode_weights(const Device& dev, std::size_t out, std::size_t in) {
     auto w = dev.template buffer<storage_t<F>>(stored_weights<F>(out * in));
-    auto scales = dev.template buffer<float>(stored_scales<F>(out * in));
+    auto scales = dev.template buffer<scale_t>(stored_scales<F>(out * in));
     return DecodeWeights<decltype(w), decltype(scales)>{std::move(w), std::move(scales)};
 }
 
-template <class FBuffer, class WBuffer, class CBuffer = FBuffer>
+template <class FBuffer, class WBuffer, class SBuffer, class CBuffer = FBuffer>
 struct DecodeBuffers {
     FBuffer x, xn, qkv;                          // xn: x or h after its RMSNorm
     CBuffer k_cache, v_cache;                    // precision KV (DecodeKernels)
     FBuffer scores, block_max, attn, h, act, y;  // block_max: decode_scores' key-block maxima
     FBuffer cos_table, sin_table;
     FBuffer qkv_normed, q_norm, k_norm;                        // QK-norm shapes only (1 element otherwise)
-    DecodeWeights<WBuffer, FBuffer> w_qkv, w_o, w_gu, w_down;  // w_gu's rows are interleaved
+    DecodeWeights<WBuffer, SBuffer> w_qkv, w_o, w_gu, w_down;  // w_gu's rows are interleaved
     FBuffer input_norm, post_norm;                             // the RMSNorm weights before w_qkv and w_gu
+    int max_len;                                               // positions the KV caches hold
 };
 
 template <Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
-auto make_decode_buffers(const Device& dev) {
+auto make_decode_buffers(const Device& dev, int max_len = kDecodeMaxLen) {
     auto f = [&](std::size_t n) { return dev.template buffer<float>(n); };
     auto cache = [&](std::size_t n) { return dev.template buffer<precision_t<KV>>(n); };
     auto w = [&](std::size_t out, std::size_t in) { return make_decode_weights<F>(dev, out, in); };
-    constexpr std::size_t kL = kDecodeMaxLen, kKv = S::kKvHeads * S::kHeadDim;
-    return DecodeBuffers<decltype(f(1)), decltype(dev.template buffer<storage_t<F>>(1)), decltype(cache(1))>{
+    constexpr std::size_t kKv = S::kKvHeads * S::kHeadDim;
+    const std::size_t positions = std::size_t(max_len);
+    return DecodeBuffers<decltype(f(1)), decltype(dev.template buffer<storage_t<F>>(1)),
+                         decltype(dev.template buffer<scale_t>(1)), decltype(cache(1))>{
         f(S::kModel),
         f(S::kModel),
         f(S::kQkv),
-        cache(kL * kKv),
-        cache(kL * kKv),
-        f(std::size_t(S::kHeads) * kL),
-        f(std::size_t(S::kHeads) * (kL / kScoreKeys)),
+        cache(positions * kKv),
+        cache(positions * kKv),
+        f(S::kHeads * positions),
+        f(S::kHeads * (positions / kScoreKeys)),
         f(S::kHeads * S::kHeadDim),
         f(S::kModel),
         f(S::kInter),
         f(S::kModel),
-        f(kL * S::kHeadDim / 2),
-        f(kL * S::kHeadDim / 2),
+        f(positions * S::kHeadDim / 2),
+        f(positions * S::kHeadDim / 2),
         f(S::kQkNorm ? S::kQkv : 1),
         f(S::kQkNorm ? S::kHeadDim : 1),
         f(S::kQkNorm ? S::kHeadDim : 1),
@@ -128,7 +132,8 @@ auto make_decode_buffers(const Device& dev) {
         w(2 * S::kInter, S::kModel),
         w(S::kModel, S::kInter),
         f(S::kModel),
-        f(S::kModel)};
+        f(S::kModel),
+        max_len};
 }
 
 // Encode one decode step at position `pos` (0-based: the cache holds positions 0 .. pos-1 before this step), reading
@@ -183,7 +188,7 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .pos = pos,
                          .k_col = kQ,
                          .kv_dim = kK,
-                         .max_len = kDecodeMaxLen},
+                         .max_len = b.max_len},
                         std::size_t(kK)));
     const std::size_t key_blocks = std::size_t(pos / kScoreKeys + 1);  // blocks covering positions 0..pos
     step(batch.dispatch(k.scores,
@@ -194,7 +199,7 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .cos_table = b.cos_table,
                          .sin_table = b.sin_table,
                          .pos = pos,
-                         .max_len = kDecodeMaxLen,
+                         .max_len = b.max_len,
                          .pairs_per_kv = kPairs / kKv,
                          .scale = 1.0f / std::sqrt(float(kHd))},
                         Groups{key_blocks, std::size_t(kPairs), 1}));
@@ -204,13 +209,13 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .block_max = b.block_max,
                          .v = b.v_cache,
                          .pos = pos,
-                         .max_len = kDecodeMaxLen,
+                         .max_len = b.max_len,
                          .pairs_per_kv = kPairs / kKv},
                         Groups{std::size_t(kHd / kValueDims), std::size_t(kPairs), 1}));
     residual(b.w_o, b.attn, x, b.h, kD, kQ);
-    // One program per (gate, up) row pair: S::kInter programs, each writing one act element.
     norm(b.h, b.post_norm);
-    step(batch.dispatch(k.swiglu_gemv, gemv_args(b.w_gu, b.act, 2 * S::kInter), std::size_t(S::kInter)));
+    step(batch.dispatch(k.swiglu_gemv, gemv_args(b.w_gu, b.act, 2 * S::kInter),
+                        decode_programs<F>(2 * S::kInter)));
     residual(b.w_down, b.act, b.h, y, kD, S::kInter);
     return r;
 }
@@ -297,15 +302,16 @@ std::expected<TokenKernels<KernelT, F, S, KV>, std::string> load_token_kernels(c
 }
 
 // A whole decoder on the GPU: per-layer weights and KV caches, the embedding table ([vocab, d] in format F),
-// which is also the lm_head, the logits, and the token ids (tokens[0] is the prompt's last token, tokens[t + 1] the
-// t-th generated one).
-template <class FBuffer, class WBuffer, class IBuffer, class CBuffer = FBuffer>
+// which is also the lm_head unless the model has its own, the logits, and the token ids (tokens[0] is the prompt's last
+// token, tokens[t + 1] the t-th generated one).
+template <class FBuffer, class WBuffer, class SBuffer, class IBuffer, class CBuffer = FBuffer>
 struct DecodeModel {
-    std::vector<DecodeBuffers<FBuffer, WBuffer, CBuffer>> layers;
+    std::vector<DecodeBuffers<FBuffer, WBuffer, SBuffer, CBuffer>> layers;
     FBuffer x, y, xn, logits;
     FBuffer block_best, block_index;  // argmax_blocks -> argmax
-    DecodeWeights<WBuffer, FBuffer> embedding;
-    FBuffer final_norm;  // the RMSNorm weight before the lm_head
+    DecodeWeights<WBuffer, SBuffer> embedding;
+    std::optional<DecodeWeights<WBuffer, SBuffer>> lm_head;  // [vocab, d]; empty: the embedding table
+    FBuffer final_norm;                                      // the RMSNorm weight before the lm_head
     IBuffer tokens;
     int vocab;
     SampleBuffers<FBuffer, IBuffer> candidates;
@@ -313,13 +319,14 @@ struct DecodeModel {
 };
 
 template <Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
-auto make_decode_model(const Device& dev, int layers, int vocab, int max_tokens) {
+auto make_decode_model(const Device& dev, int layers, int vocab, int max_tokens, int max_len = kDecodeMaxLen) {
     auto f = [&](std::size_t n) { return dev.template buffer<float>(n); };
     using Layer = decltype(make_decode_buffers<F, S, KV>(dev));
     std::vector<Layer> ls;
-    for (int l = 0; l < layers; ++l) ls.push_back(make_decode_buffers<F, S, KV>(dev));
+    for (int l = 0; l < layers; ++l) ls.push_back(make_decode_buffers<F, S, KV>(dev, max_len));
     return DecodeModel<decltype(f(1)), decltype(dev.template buffer<storage_t<F>>(1)),
-                       decltype(dev.template buffer<int>(1)), decltype(dev.template buffer<precision_t<KV>>(1))>{
+                       decltype(dev.template buffer<scale_t>(1)), decltype(dev.template buffer<int>(1)),
+                       decltype(dev.template buffer<precision_t<KV>>(1))>{
         std::move(ls),
         f(S::kModel),
         f(S::kModel),
@@ -328,6 +335,7 @@ auto make_decode_model(const Device& dev, int layers, int vocab, int max_tokens)
         f(kArgmaxMaxBlocks),
         f(kArgmaxMaxBlocks),
         make_decode_weights<F>(dev, std::size_t(vocab), S::kModel),
+        std::nullopt,
         f(S::kModel),
         dev.template buffer<int>(std::size_t(max_tokens) + 1),
         vocab,
@@ -351,8 +359,9 @@ std::expected<void, std::string> encode_lm_head(Batch& batch, const Kernels& k, 
         !r) {
         return r;
     }
-    GemvArgs<F> head{.y = m.logits, .x = m.xn, .w = m.embedding.w, .scales = {}, .n = m.vocab, .k = S::kModel};
-    bind_scales<F>(head, m.embedding.scales);
+    const auto& weights = m.lm_head ? *m.lm_head : m.embedding;
+    GemvArgs<F> head{.y = m.logits, .x = m.xn, .w = weights.w, .scales = {}, .n = m.vocab, .k = S::kModel};
+    bind_scales<F>(head, weights.scales);
     return batch.dispatch(k.layer.gemv, head, decode_programs<F>(m.vocab));
 }
 

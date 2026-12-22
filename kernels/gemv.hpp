@@ -3,7 +3,7 @@
 // One kernel template; the format is a template parameter and the dequantization is ordinary DSL code chosen with
 // `if constexpr`. Adding a format means adding a branch here, not writing a new kernel per backend.
 //
-// Quantized formats store weights as two arrays: `w` holds the quantized values, `scales` one float per 32 consecutive
+// Quantized formats store weights as two arrays: `w` holds the quantized values, `scales` one bf16 per 32 consecutive
 // weights (counted over the flat n*k element index). Weight i is:
 //   q8: float(w[i]) * scales[i / 32]                              (w is int8)
 //   q4: (float(nibble i) - 8) * scales[i / 32]  (nibble i: the low half of byte i/2 for even i, else the high half)
@@ -44,6 +44,7 @@ template <Format F>
 using storage_t = typename weight_storage<F>::type;
 
 inline constexpr int kQuantBlock = 32;  // weights per scale
+using scale_t = plgpu::bf16;            // 16 bits: a float would be a fifth of q4's bytes
 
 // Whether F has scales. f32 and bf16 kernels never read theirs, so the argument stays unbound.
 template <Format F>
@@ -61,8 +62,8 @@ constexpr std::size_t stored_scales(std::size_t count) {
 
 // Bytes per weight, its share of a scale included.
 template <Format F>
-inline constexpr double kBytesPerWeight =
-    (F == Format::q4 ? 0.5 : double(sizeof(storage_t<F>))) + (kQuantized<F> ? 4.0 / kQuantBlock : 0.0);
+inline constexpr double kBytesPerWeight = (F == Format::q4 ? 0.5 : double(sizeof(storage_t<F>))) +
+                                          (kQuantized<F> ? double(sizeof(scale_t)) / kQuantBlock : 0.0);
 
 // Bind a quantized format's scales.
 template <Format F, class Args, class Buffer>
@@ -75,7 +76,7 @@ struct GemvArgs {
     plgpu::out<float> y;        // [n]
     plgpu::in<float> x;         // [k]
     plgpu::in<storage_t<F>> w;  // [n, k] values (q4: [n * k / 2] bytes)
-    plgpu::in<float> scales;    // [n * k / 32]; q8 and q4 only (f32 and bf16 don't read it, so leave it unbound)
+    plgpu::in<scale_t> scales;  // [n * k / 32]; q8 and q4 only (f32 and bf16 don't read it, so leave it unbound)
     plgpu::uniform<int> n;
     plgpu::uniform<int> k;
 };
@@ -85,6 +86,12 @@ template <class Program, class T, class Fill>
 constexpr plgpu::value load_where(Program& t, const plgpu::in<T>& buffer, const plgpu::value& index,
                                   const plgpu::value* ok, Fill fill) {
     return ok ? t.load(buffer, index, *ok, fill) : t.load(buffer, index);
+}
+
+// The scale of weight i.
+template <class Program, class Args>
+constexpr plgpu::value load_scale(Program& t, const Args& p, const plgpu::value& i, const plgpu::value* ok = nullptr) {
+    return plgpu::cast<float>(load_where(t, p.scales, i / kQuantBlock, ok, 0.0f));
 }
 
 // Weight i (a tile of flat indices) as float, for format F. With `ok` (a mask), positions past the row's end read
@@ -97,11 +104,14 @@ constexpr plgpu::value dequant(Program& t, const Args& p, const plgpu::value& i,
     } else if constexpr (F == Format::bf16) {
         return plgpu::cast<float>(load_where(t, p.w, i, ok, 0.0f));
     } else if constexpr (F == Format::q8) {
-        return plgpu::cast<float>(load_where(t, p.w, i, ok, 0)) * load_where(t, p.scales, i / kQuantBlock, ok, 0.0f);
+        return plgpu::cast<float>(load_where(t, p.w, i, ok, 0)) * load_scale(t, p, i, ok);
     } else {
         auto byte = load_where(t, p.w, i / 2, ok, 0);
-        auto nibble = (byte >> ((i & 1) * 4)) & 15;
-        return (plgpu::cast<float>(nibble) - 8.0f) * load_where(t, p.scales, i / kQuantBlock, ok, 0.0f);
+        // The high half is masked where it stands and divided by 16 as a float: a shift per weight costs more time than
+        // reading the weight.
+        auto low = (i & 1) == 0;
+        auto level = plgpu::cast<float>(byte & plgpu::where(low, 15, 240)) * plgpu::where(low, 1.0f, 1.0f / 16);
+        return (level - 8.0f) * load_scale(t, p, i, ok);
     }
 }
 
@@ -113,10 +123,10 @@ constexpr std::array<plgpu::value, 8> dequant8(Program& t, const Args& p, const 
         if constexpr (F == Format::f32 || F == Format::bf16) {
             return std::array<plgpu::value, 8>{plgpu::cast<float>(t.load(p.w, i + int(E)))...};
         } else if constexpr (F == Format::q8) {
-            auto scale = t.load(p.scales, i / kQuantBlock);
+            auto scale = load_scale(t, p, i);
             return std::array<plgpu::value, 8>{plgpu::cast<float>(t.load(p.w, i + int(E))) * scale...};
         } else {
-            auto scale = t.load(p.scales, i / kQuantBlock), at = i / 2;
+            auto scale = load_scale(t, p, i), at = i / 2;
             const plgpu::value bytes[4] = {t.load(p.w, at), t.load(p.w, at + 1), t.load(p.w, at + 2),
                                            t.load(p.w, at + 3)};
             auto nibble = [&](int e) { return e % 2 == 0 ? bytes[e / 2] & 15 : bytes[e / 2] >> 4; };  // low one first
@@ -162,56 +172,22 @@ constexpr void gemv(plgpu::program<256, 8>& t, const GemvArgs<F>& p) {
 //   row's weights.
 // * R rows per program: each 256-wide x tile is loaded once and reused for R rows, R rows' weight loads are in flight
 //   together, and the fixed per-program cost (launch, x loads, the reduction) is shared.
-// The R accumulators are a tuple carry, unrolled during tracing: R independent tiles of 256, 8 per thread.
+// * The loop carries R floats, not R tiles: each step adds the sum of a row's products. The emitters keep a partial sum
+//   per thread and combine the threads once, after the loop, where that's faster.
 inline constexpr int kGemvDecodeBlock = 256;  // one 8-wide chunk per thread per row per step (32 threads x 8)
-// R = 2 for every format: with R = 4, a 1024-row GEMV gets only 256 programs, too few to fill the GPU. One R for every
-// format and backend keeps one kernel source.
+// q4 takes R = 4: its rows are the shortest in bytes, so more of a program's time is x loads and arithmetic. The wider
+// formats take 2, which gives a 1024-row GEMV enough programs to fill the GPU.
 template <Format F>
-inline constexpr int kDecodeRows = 2;
+inline constexpr int kDecodeRows = F == Format::q4 ? 4 : 2;
 
-// q4 sweeps 512 columns per step (16 weights per thread, two 8-wide loads per row) and reduces each row's products to a
-// scalar every step, so the loop carries R floats instead of R tiles: wide per-thread arrays are slow to
-// carry across a loop.
-template <Format F>
-inline constexpr bool kScalarCarries = F == Format::q4;
-template <Format F>
-inline constexpr int kDecodeTile = kScalarCarries<F> ? 512 : kGemvDecodeBlock;
-
-// A row's dot product from its carry: the carry itself when it's a scalar, else its sum.
-template <Format F>
-constexpr plgpu::value row_sum(const plgpu::value& acc) {
-    if constexpr (kScalarCarries<F>) {
-        return acc;
-    } else {
-        return plgpu::sum(acc);
-    }
-}
-
-// The core: R rows' dot products of W with x, returned as a tuple of carries (reduce each with row_sum<F>). Rows past n
-// are clamped to n - 1 for loading, so a partial last program stays in bounds; the caller masks its stores
-// (store_rows). The loop structure is gemv_rows': whole tiles first, unmasked, then at most one masked tile for a
-// ragged k.
+// The core: R rows' dot products of W with x, returned as a tuple. Rows past n are clamped to n - 1 for loading, so a
+// partial last program stays in bounds; the caller masks its stores (store_rows). The loop structure is gemv_rows':
+// whole tiles first, unmasked, then at most one masked tile for a ragged k.
 template <Format F, int R, class Args>
 constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p) {
-    constexpr int kB = kDecodeTile<F>;
+    constexpr int kB = kGemvDecodeBlock;
     auto row0 = t.program_id() * R;
-    // Every carry starts at zero; the comma expression just repeats the call once per index.
-    auto init = [&]<std::size_t... I>(std::index_sequence<I...>) {
-        if constexpr (kScalarCarries<F>) {
-            return std::tuple{((void)I, 0.0f)...};
-        } else {
-            return std::tuple{((void)I, t.template zeros<float, kB>())...};
-        }
-    }(std::make_index_sequence<R>{});
-    // A step's contribution to a carry: the tile itself, or (scalar carries) its sum.
-    auto add = [](const plgpu::value& acc, const plgpu::value& tile) {
-        if constexpr (kScalarCarries<F>) {
-            return acc + plgpu::sum(tile);
-        } else {
-            return acc + tile;
-        }
-    };
-    // One tile step: carry I is row I's accumulator.
+    // One tile step: carry I is row I's sum so far.
     auto step = [&](const plgpu::value& off, bool masked, const auto& accs) {
         auto col = off + t.template arange<kB>();
         auto in_row = col < p.k;
@@ -220,11 +196,15 @@ constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p) {
         return [&]<std::size_t... I>(std::index_sequence<I...>) {
             auto next = [&]<std::size_t J>(std::integral_constant<std::size_t, J>) {
                 auto base = plgpu::min(row0 + int(J), p.n - 1) * p.k;
-                return add(std::get<J>(accs), dequant<F>(t, p, base + col, ok) * x);
+                return std::get<J>(accs) + plgpu::sum(dequant<F>(t, p, base + col, ok) * x);
             };
             return std::tuple{next(std::integral_constant<std::size_t, I>{})...};
         }(std::make_index_sequence<R>{});
     };
+    // Every carry starts at zero; the comma expression just repeats it once per index.
+    auto init = []<std::size_t... I>(std::index_sequence<I...>) {
+        return std::tuple{((void)I, 0.0f)...};
+    }(std::make_index_sequence<R>{});
     auto whole = p.k / kB * kB;
     auto accs =
         t.for_range(0, whole, kB, init, [&](auto off, auto... acc) { return step(off, false, std::tuple{acc...}); });
@@ -237,7 +217,7 @@ template <Format F, int R, class Args, class Accs, class Epilogue>
 constexpr void store_rows(plgpu::program<32, 8>& t, const Args& p, const Accs& accs, Epilogue&& epilogue) {
     auto row0 = t.program_id() * R;
     [&]<std::size_t... I>(std::index_sequence<I...>) {
-        (t.store(p.y, row0 + int(I), epilogue(int(I), row_sum<F>(std::get<I>(accs))), row0 + int(I) < p.n), ...);
+        (t.store(p.y, row0 + int(I), epilogue(int(I), std::get<I>(accs)), row0 + int(I) < p.n), ...);
     }(std::make_index_sequence<R>{});
 }
 
@@ -256,14 +236,19 @@ constexpr void gemv_decode(plgpu::program<32, 8>& t, const GemvArgs<F>& p) {
 
 // act[i] = silu(gate_i) * up_i with [gate_i; up_i] = W x: the MLP's first half in one dispatch. W's rows are
 // interleaved at load time (interleave_gate_up in decode_block.hpp), gate row i at row 2i and up row i at 2i + 1, so
-// one 2-row program computes exactly one (gate, up) pair and applies SwiGLU in its store. Nothing is recomputed per
+// a program computes whole (gate, up) pairs and applies SwiGLU in its store. Nothing is recomputed per
 // program, unlike computing silu_mul in the *next* GEMV's input (every down-projection program would redo all 3072
 // silus). n = rows of W = 2 * outputs.
 template <Format F>
 constexpr void gemv_swiglu(plgpu::program<32, 8>& t, const GemvArgs<F>& p) {
-    static_assert(kDecodeRows<F> == 2, "gemv_swiglu pairs a gate row with its up row: 2 rows per program");
-    auto accs = gemv_multi_rows<F, 2>(t, p);
-    t.store(p.y, t.program_id(), silu(row_sum<F>(std::get<0>(accs))) * row_sum<F>(std::get<1>(accs)));
+    constexpr int kPairs = kDecodeRows<F> / 2;
+    auto accs = gemv_multi_rows<F, 2 * kPairs>(t, p);
+    auto pair0 = t.program_id() * kPairs;
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (t.store(p.y, pair0 + int(I), silu(std::get<2 * I>(accs)) * std::get<2 * I + 1>(accs),
+                 pair0 + int(I) < p.n / 2),
+         ...);
+    }(std::make_index_sequence<kPairs>{});
 }
 
 // y = residual + W x: the residual connection fused into the GEMV's store (a scalar load per output row).
@@ -273,7 +258,7 @@ struct GemvResidualArgs {
     plgpu::in<float> x;         // [k]
     plgpu::in<float> residual;  // [n]
     plgpu::in<storage_t<F>> w;
-    plgpu::in<float> scales;
+    plgpu::in<scale_t> scales;
     plgpu::uniform<int> n;
     plgpu::uniform<int> k;
 };

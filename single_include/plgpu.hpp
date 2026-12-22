@@ -2446,6 +2446,62 @@ constexpr bool one_of(std::string_view name, std::initializer_list<std::string_v
     return false;
 }
 
+// Loop sums to reduce once, after the loop. A scalar carry that each step only adds a tile's sum to (c = c + sum(x),
+// read nowhere else in the loop) can keep a per-thread partial instead, in the sum node's variable. Float sums are
+// reassociated.
+struct DeferredSums {
+    std::vector<int> sum;        // carry -> its sum node, or -1
+    std::vector<int> loop;       // carry -> its loop_begin, or -1
+    std::vector<bool> replaced;  // a deferred sum, or the add and yield it replaces
+};
+// skip: nodes the shader doesn't have (host_only). None are deferred unless `enabled`.
+constexpr DeferredSums defer_sums(const Graph& g, const std::vector<bool>& skip, bool enabled) {
+    DeferredSums out{std::vector<int>(g.nodes.size(), -1), std::vector<int>(g.nodes.size(), -1),
+                     std::vector<bool>(g.nodes.size(), false)};
+    if (!enabled) return out;
+    std::vector<int> uses(g.nodes.size(), 0), loop_of(g.nodes.size(), -1), open;
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+        const Node& n = g.nodes[i];
+        if (skip[i]) continue;
+        for (int o : {n.a, n.b, n.c, n.d}) {
+            if (o >= 0 && !(n.op == Op::loop_end && o == n.a)) ++uses[static_cast<std::size_t>(o)];
+        }
+        if (n.op == Op::loop_begin) {
+            open.push_back(static_cast<int>(i));
+        } else if (n.op == Op::loop_end) {
+            open.pop_back();
+        } else if (!open.empty()) {
+            loop_of[i] = open.back();
+        }
+    }
+    for (std::size_t y = 0; y < g.nodes.size(); ++y) {
+        const Node& yield = g.nodes[y];
+        if (skip[y] || yield.op != Op::yield || loop_of[y] < 0) continue;
+        const int c = yield.a, add = yield.b, begin = loop_of[y];
+        const Node& carry = g.nodes[static_cast<std::size_t>(c)];
+        const Node& sum = g.nodes[static_cast<std::size_t>(add)];
+        if (carry.op != Op::carry || carry.size != 0 || sum.op != Op::add || sum.size != 0) continue;
+        const int s = sum.a == c ? sum.b : sum.b == c ? sum.a : -1;
+        if (s < 0 || g.nodes[static_cast<std::size_t>(s)].op != Op::reduce_sum) continue;
+        if (loop_of[static_cast<std::size_t>(s)] != begin) continue;  // a sum from before the loop is added as it is
+        if (uses[static_cast<std::size_t>(s)] != 1 || uses[static_cast<std::size_t>(add)] != 1) continue;
+        // Inside the loop (nested loops included), the carry is read only by the add and its own yield.
+        bool alone = true;
+        for (std::size_t j = static_cast<std::size_t>(begin) + 1; j < g.nodes.size(); ++j) {
+            const Node& m = g.nodes[j];
+            if (m.op == Op::loop_end && m.a == begin) break;
+            if (skip[j] || j == y || static_cast<int>(j) == add) continue;
+            for (int o : {m.a, m.b, m.c, m.d}) alone = alone && o != c;
+        }
+        if (!alone) continue;
+        out.sum[static_cast<std::size_t>(c)] = s;
+        out.loop[static_cast<std::size_t>(c)] = begin;
+        out.replaced[static_cast<std::size_t>(s)] = out.replaced[static_cast<std::size_t>(add)] = out.replaced[y] =
+            true;
+    }
+    return out;
+}
+
 // Names every emitter gives its own variables: plgpu_*, and v0, v1, ...
 constexpr bool is_emitter_name(std::string_view name) {
     if (name.starts_with("plgpu_")) return true;
@@ -4431,10 +4487,33 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
         }
     };
 
+    // Writes " = simd_sum(v);" or its threadgroup-wide counterpart: combine node i's partials across the program.
+    auto combine = [&](int i, int kind) {
+        const int ty = type_index(g.nodes[static_cast<std::size_t>(i)].type);
+        uses_reduce[kind][ty] = true;
+        if (threads == 32) {
+            // A one-simdgroup program: the simdgroup *is* the threadgroup, so one SIMD-group function combines all of
+            // it in registers. No threadgroup memory, no barrier.
+            body += "= simd_";
+            body += kReduceNames[kind];
+            body += '(';
+            put(i, false);
+            body += ");\n";
+        } else {
+            body += "= plgpu_";
+            body += kReduceNames[kind];
+            body += kTypeSuffix[ty];
+            body += '(';
+            put(i, false);
+            body += ", scratch, sg, lane);\n";
+        }
+    };
+
     const std::vector<bool> skip = host_only(g);  // require nodes and what only they use
+    const detail::DeferredSums deferred = detail::defer_sums(g, skip, true);
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];
-        if (skip[i]) continue;
+        if (skip[i] || (deferred.replaced[i] && n.op != Op::reduce_sum)) continue;
         const bool tile = arrayed(n);
         // Anything that emits a line ends the run of fusable staging copies.
         if (n.op != Op::load_block && n.op != Op::constant && n.op != Op::param && n.op != Op::program_id &&
@@ -4821,31 +4900,28 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
             case Op::reduce_sum:
             case Op::reduce_max:
             case Op::reduce_min: {
-                // This thread's partial over its elements, then the threadgroup-wide combine.
+                // This thread's partial over its elements, then the threadgroup-wide combine: for a deferred sum, after
+                // the loop. Its steps are summed in a local of their own, then added to the partial declared with the
+                // carry: adding the elements straight into the partial would chain every add through the loop.
                 const int kind = n.op == Op::reduce_sum ? 0 : n.op == Op::reduce_max ? 1 : 2;
-                const int ty = type_index(n.type);
-                uses_reduce[kind][ty] = true;
+                const Ref partial = ref[i];
                 define(i, /*mutable_scalar=*/true);
-                body += kIdentity[kind][ty];
+                body += kIdentity[kind][type_index(n.type)];
                 body += ";\n";
                 accumulate(static_cast<int>(i), n.a, kind);
                 indent();
-                put(static_cast<int>(i), false);
-                if (threads == 32) {
-                    // A one-simdgroup program: the simdgroup *is* the threadgroup, so one SIMD-group function combines
-                    // all of it in registers. No threadgroup memory, no barrier.
-                    body += " = simd_";
-                    body += kReduceNames[kind];
-                    body += '(';
+                if (deferred.replaced[i]) {
+                    const Ref step = std::exchange(ref[i], partial);
                     put(static_cast<int>(i), false);
-                    body += ");\n";
+                    body += " += ";
+                    ref[i] = step;
+                    put(static_cast<int>(i), false);
+                    ref[i] = partial;
+                    body += ";\n";
                 } else {
-                    body += " = plgpu_";
-                    body += kReduceNames[kind];
-                    body += kTypeSuffix[ty];
-                    body += '(';
                     put(static_cast<int>(i), false);
-                    body += ", scratch, sg, lane);\n";
+                    body += ' ';
+                    combine(static_cast<int>(i), kind);
                 }
                 break;
             }
@@ -5330,6 +5406,11 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
                 define(i, /*mutable_scalar=*/true);
                 put(n.a, tile);
                 body += ";\n";
+                if (const int s = deferred.sum[i]; s >= 0) {  // this thread's partial of the deferred sums
+                    define(static_cast<std::size_t>(s), /*mutable_scalar=*/true);
+                    body += kIdentity[0][type_index(n.type)];
+                    body += ";\n";
+                }
                 break;
             case Op::loop_begin:
                 ref[i] = {.kind = Ref::local, .index = next_local++, .type = n.type};
@@ -5370,6 +5451,14 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
                 break;  // host-only; skipped above
             case Op::loop_end:
                 close_brace();
+                // The deferred sums: c += combined partial.
+                for (std::size_t c = 0; c < g.nodes.size(); ++c) {
+                    if (deferred.loop[c] != n.a) continue;
+                    indent();
+                    put(static_cast<int>(c), false);
+                    body += " +";
+                    combine(deferred.sum[c], 0);
+                }
                 if (uses_staging) staged_read = true;
                 if (stages.any_shared) shared_added = shared_loaded = true;
                 for (std::size_t c = 0; c < g.nodes.size(); ++c) {
@@ -7375,58 +7464,12 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
     const std::vector<bool> skip = host_only(g);  // require nodes and what only they use
 
     // OpenCL has no subgroups, so every reduction is a round trip through local memory with barriers; CUDA's shuffles
-    // are cheaper, but not free. A scalar carry that each step only adds a tile's sum to (c
-    // = c + sum(x), read nowhere else in the loop) keeps a per-thread partial instead, in the sum node's variable, and
-    // is reduced once after the loop. Float sums are reassociated.
-    std::vector<int> deferred_sum(g.nodes.size(), -1);   // carry -> its sum node
-    std::vector<int> deferred_loop(g.nodes.size(), -1);  // carry -> its loop_begin
-    std::vector<bool> deferred(g.nodes.size(), false);   // a deferred sum, or the add and yield it replaces
-    if (cl) {
-        std::vector<int> uses(g.nodes.size(), 0), loop_of(g.nodes.size(), -1), open;
-        for (std::size_t i = 0; i < g.nodes.size(); ++i) {
-            const Node& n = g.nodes[i];
-            if (skip[i]) continue;
-            for (int o : {n.a, n.b, n.c, n.d}) {
-                if (o >= 0 && !(n.op == Op::loop_end && o == n.a)) ++uses[static_cast<std::size_t>(o)];
-            }
-            if (n.op == Op::loop_begin) {
-                open.push_back(static_cast<int>(i));
-            } else if (n.op == Op::loop_end) {
-                open.pop_back();
-            } else if (!open.empty()) {
-                loop_of[i] = open.back();
-            }
-        }
-        for (std::size_t y = 0; y < g.nodes.size(); ++y) {
-            const Node& yield = g.nodes[y];
-            if (skip[y] || yield.op != Op::yield || loop_of[y] < 0) continue;
-            const int c = yield.a, add = yield.b, begin = loop_of[y];
-            const Node& carry = g.nodes[static_cast<std::size_t>(c)];
-            const Node& sum = g.nodes[static_cast<std::size_t>(add)];
-            if (carry.op != Op::carry || carry.size != 0 || sum.op != Op::add || sum.size != 0) continue;
-            const int s = sum.a == c ? sum.b : sum.b == c ? sum.a : -1;
-            if (s < 0 || g.nodes[static_cast<std::size_t>(s)].op != Op::reduce_sum) continue;
-            if (loop_of[static_cast<std::size_t>(s)] != begin)
-                continue;  // a sum from before the loop is added as it is
-            if (uses[static_cast<std::size_t>(s)] != 1 || uses[static_cast<std::size_t>(add)] != 1) continue;
-            // Inside the loop (nested loops included), the carry is read only by the add and its own yield.
-            bool alone = true;
-            for (std::size_t j = static_cast<std::size_t>(begin) + 1; j < g.nodes.size(); ++j) {
-                const Node& m = g.nodes[j];
-                if (m.op == Op::loop_end && m.a == begin) break;
-                if (skip[j] || j == y || static_cast<int>(j) == add) continue;
-                for (int o : {m.a, m.b, m.c, m.d}) alone = alone && o != c;
-            }
-            if (!alone) continue;
-            deferred_sum[static_cast<std::size_t>(c)] = s;
-            deferred_loop[static_cast<std::size_t>(c)] = begin;
-            deferred[static_cast<std::size_t>(s)] = deferred[static_cast<std::size_t>(add)] = deferred[y] = true;
-        }
-    }
+    // are cheaper, but not free.
+    const detail::DeferredSums deferred = detail::defer_sums(g, skip, cl);
 
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];
-        if (skip[i] || (deferred[i] && n.op != Op::reduce_sum)) continue;
+        if (skip[i] || (deferred.replaced[i] && n.op != Op::reduce_sum)) continue;
         const bool tile = arrayed(n);
         if (n.op != Op::load_block && n.op != Op::constant && n.op != Op::param && n.op != Op::program_id &&
             n.op != Op::global_id && n.op != Op::block_bounds) {
@@ -7652,7 +7695,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
             case Op::reduce_min: {
                 const int kind = n.op == Op::reduce_sum ? 0 : n.op == Op::reduce_max ? 1 : 2;
                 const int ty = type_index(n.type);
-                if (deferred[i]) {
+                if (deferred.replaced[i]) {
                     // This step's sum in its own local, then one add to the partial declared with the carry: adding
                     // the elements straight into the partial chains every add through the loop.
                     const Ref partial = ref[i];
@@ -8780,7 +8823,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 define(i, /*mutable_scalar=*/true);
                 put_as(n.a, value_type(n.type), tile);
                 close_define(n);
-                if (const int s = deferred_sum[i]; s >= 0) {  // this thread's partial of the deferred sums
+                if (const int s = deferred.sum[i]; s >= 0) {  // this thread's partial of the deferred sums
                     const Type ty = g.nodes[static_cast<std::size_t>(s)].type;
                     ref[static_cast<std::size_t>(s)] = {.kind = Ref::local, .index = next_local++, .type = ty};
                     indent();
@@ -8837,7 +8880,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         if (opened) close_brace();
                         break;
                     }
-                    if (deferred_loop[c] != n.a) continue;
+                    if (deferred.loop[c] != n.a) continue;
                     if (!opened) {
                         const Node& begin = g.nodes[static_cast<std::size_t>(n.a)];
                         indent();
@@ -8851,7 +8894,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                         ++depth;
                         opened = 1;
                     }
-                    const int s = deferred_sum[c], ty = type_index(g.nodes[static_cast<std::size_t>(s)].type);
+                    const int s = deferred.sum[c], ty = type_index(g.nodes[static_cast<std::size_t>(s)].type);
                     uses_reduce[0][ty] = true;
                     uses_tid = true;
                     indent();

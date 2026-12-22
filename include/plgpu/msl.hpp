@@ -1409,10 +1409,33 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
         }
     };
 
+    // Writes " = simd_sum(v);" or its threadgroup-wide counterpart: combine node i's partials across the program.
+    auto combine = [&](int i, int kind) {
+        const int ty = type_index(g.nodes[static_cast<std::size_t>(i)].type);
+        uses_reduce[kind][ty] = true;
+        if (threads == 32) {
+            // A one-simdgroup program: the simdgroup *is* the threadgroup, so one SIMD-group function combines all of
+            // it in registers. No threadgroup memory, no barrier.
+            body += "= simd_";
+            body += kReduceNames[kind];
+            body += '(';
+            put(i, false);
+            body += ");\n";
+        } else {
+            body += "= plgpu_";
+            body += kReduceNames[kind];
+            body += kTypeSuffix[ty];
+            body += '(';
+            put(i, false);
+            body += ", scratch, sg, lane);\n";
+        }
+    };
+
     const std::vector<bool> skip = host_only(g);  // require nodes and what only they use
+    const detail::DeferredSums deferred = detail::defer_sums(g, skip, true);
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];
-        if (skip[i]) continue;
+        if (skip[i] || (deferred.replaced[i] && n.op != Op::reduce_sum)) continue;
         const bool tile = arrayed(n);
         // Anything that emits a line ends the run of fusable staging copies.
         if (n.op != Op::load_block && n.op != Op::constant && n.op != Op::param && n.op != Op::program_id &&
@@ -1799,31 +1822,28 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
             case Op::reduce_sum:
             case Op::reduce_max:
             case Op::reduce_min: {
-                // This thread's partial over its elements, then the threadgroup-wide combine.
+                // This thread's partial over its elements, then the threadgroup-wide combine: for a deferred sum, after
+                // the loop. Its steps are summed in a local of their own, then added to the partial declared with the
+                // carry: adding the elements straight into the partial would chain every add through the loop.
                 const int kind = n.op == Op::reduce_sum ? 0 : n.op == Op::reduce_max ? 1 : 2;
-                const int ty = type_index(n.type);
-                uses_reduce[kind][ty] = true;
+                const Ref partial = ref[i];
                 define(i, /*mutable_scalar=*/true);
-                body += kIdentity[kind][ty];
+                body += kIdentity[kind][type_index(n.type)];
                 body += ";\n";
                 accumulate(static_cast<int>(i), n.a, kind);
                 indent();
-                put(static_cast<int>(i), false);
-                if (threads == 32) {
-                    // A one-simdgroup program: the simdgroup *is* the threadgroup, so one SIMD-group function combines
-                    // all of it in registers. No threadgroup memory, no barrier.
-                    body += " = simd_";
-                    body += kReduceNames[kind];
-                    body += '(';
+                if (deferred.replaced[i]) {
+                    const Ref step = std::exchange(ref[i], partial);
                     put(static_cast<int>(i), false);
-                    body += ");\n";
+                    body += " += ";
+                    ref[i] = step;
+                    put(static_cast<int>(i), false);
+                    ref[i] = partial;
+                    body += ";\n";
                 } else {
-                    body += " = plgpu_";
-                    body += kReduceNames[kind];
-                    body += kTypeSuffix[ty];
-                    body += '(';
                     put(static_cast<int>(i), false);
-                    body += ", scratch, sg, lane);\n";
+                    body += ' ';
+                    combine(static_cast<int>(i), kind);
                 }
                 break;
             }
@@ -2308,6 +2328,11 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
                 define(i, /*mutable_scalar=*/true);
                 put(n.a, tile);
                 body += ";\n";
+                if (const int s = deferred.sum[i]; s >= 0) {  // this thread's partial of the deferred sums
+                    define(static_cast<std::size_t>(s), /*mutable_scalar=*/true);
+                    body += kIdentity[0][type_index(n.type)];
+                    body += ";\n";
+                }
                 break;
             case Op::loop_begin:
                 ref[i] = {.kind = Ref::local, .index = next_local++, .type = n.type};
@@ -2348,6 +2373,14 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
                 break;  // host-only; skipped above
             case Op::loop_end:
                 close_brace();
+                // The deferred sums: c += combined partial.
+                for (std::size_t c = 0; c < g.nodes.size(); ++c) {
+                    if (deferred.loop[c] != n.a) continue;
+                    indent();
+                    put(static_cast<int>(c), false);
+                    body += " +";
+                    combine(deferred.sum[c], 0);
+                }
                 if (uses_staging) staged_read = true;
                 if (stages.any_shared) shared_added = shared_loaded = true;
                 for (std::size_t c = 0; c < g.nodes.size(); ++c) {

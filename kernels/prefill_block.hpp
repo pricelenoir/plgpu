@@ -22,7 +22,9 @@
 #include "rope.hpp"
 #include "silu_mul.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <expected>
 #include <string>
 #include <type_traits>
@@ -43,7 +45,7 @@ template <Format F, Precision P>
 struct DequantArgs {
     plgpu::out<precision_t<P>> wf;  // [count]
     plgpu::in<storage_t<F>> w;
-    plgpu::in<float> scales;  // q8/q4 only
+    plgpu::in<scale_t> scales;  // q8/q4 only
     plgpu::uniform<int> count;
 };
 
@@ -60,7 +62,7 @@ template <Format F, Precision P>
 struct DequantPanelsArgs {
     plgpu::out<precision_t<P>> wf;  // [count], panels of Columns
     plgpu::in<storage_t<F>> w;
-    plgpu::in<float> scales;  // q8/q4 only
+    plgpu::in<scale_t> scales;  // q8/q4 only
     plgpu::uniform<int> count;
     plgpu::uniform<int> k;
 };
@@ -142,7 +144,7 @@ struct GemmStoredArgs {
     plgpu::out<float> c;          // [m, n]
     plgpu::in<precision_t<P>> a;  // [m, k]
     plgpu::in<storage_t<F>> w;    // W [n, k] in format F
-    plgpu::in<float> scales;      // q8/q4 only
+    plgpu::in<scale_t> scales;    // q8/q4 only
     plgpu::uniform<int> m, n, k;
 };
 
@@ -298,7 +300,7 @@ struct PrefillBuffers {
 template <class S, PrefillConfig C, class Device>
 auto make_prefill_buffers(const Device& dev, int max_prompt) {
     constexpr Precision P = C.precision;
-    const int rows = std::min(kDecodeMaxLen, prefill_rows(max_prompt));
+    const int rows = prefill_rows(max_prompt);
     const std::size_t r = std::size_t(rows), d = S::kModel, q = S::kHeads * S::kHeadDim, kv = S::kKvHeads * S::kHeadDim;
     auto f = [&](std::size_t n) { return dev.template buffer<float>(n); };
     auto w = [&](std::size_t n) { return dev.template buffer<precision_t<P>>(n); };
@@ -336,6 +338,7 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
     constexpr int kD = S::kModel, kH = S::kHeads, kKv = S::kKvHeads, kHd = S::kHeadDim;
     constexpr int kQ = kH * kHd, kK = kKv * kHd;
     const std::size_t n = std::size_t(rows);
+    if (rows > L.max_len) return std::unexpected("encode_prefill_layer: the prompt doesn't fit the KV caches");
     std::expected<void, std::string> r;
     auto step = [&](std::expected<void, std::string> e) {
         if (r && !e) r = std::move(e);
@@ -404,10 +407,10 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
     rotary(k.rotary_attn, b.q, kH, 0, kQ, 1);
     rotary(k.rotary_attn, b.k, kKv, kQ, kK, 1);
     // The K cache is dimension-major: (row, col) at col * max_len + row.
-    rotary(k.rotary, L.k_cache, kKv, kQ, 1, kDecodeMaxLen);
-    step(batch.dispatch(
-        k.cache, {.y = L.v_cache, .x = qkv, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK, .ld_out = kDecodeMaxLen},
-        n * kK));
+    rotary(k.rotary, L.k_cache, kKv, kQ, 1, L.max_len);
+    step(batch.dispatch(k.cache,
+                        {.y = L.v_cache, .x = qkv, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK, .ld_out = L.max_len},
+                        n * kK));
     FlashArgsT<P> fa;
     if constexpr (P == Precision::f16) {
         step(batch.dispatch(k.half_v, {.y = b.v, .x = qkv, .ld_in = S::kQkv, .col0 = kQ + kK, .cols = kK}, n * kK));
@@ -426,30 +429,57 @@ std::expected<void, std::string> encode_prefill_layer(Batch& batch, const Kernel
     return r;
 }
 
-// Encode the whole prefill of tokens[0 .. count) (count <= b.rows): every layer, then the lm_head of the last
-// prompt row, which picks tokens[count]. Generation continues with encode_token at t = pos = count.
+// Encode the prefill of tokens[0 .. count) (count <= b.rows): every layer, then the lm_head of the last prompt row,
+// which picks tokens[count]. Generation continues with encode_token at t = pos = count. `first` and `last` select
+// layers [first, last): the first one brings the embedding with it, the last one the lm_head.
 template <Format F, class Batch, class Kernels, class TokenKernels, class Model, class Buffers>
 std::expected<void, std::string> encode_prefill(Batch& batch, const Kernels& k, const TokenKernels& tk, const Model& m,
-                                                const Buffers& b, int count) {
+                                                const Buffers& b, int count, std::size_t first = 0,
+                                                std::size_t last = std::size_t(-1)) {
     using S = typename Kernels::shape;
+    last = std::min(last, m.layers.size());
     if (count < 1 || count > b.rows) return std::unexpected("encode_prefill: the prompt doesn't fit the buffers");
     const int rows = prefill_rows(count);
-    EmbedRowsArgs<F> e{.x = b.x, .w = m.embedding.w, .scales = {}, .tokens = m.tokens, .count = count, .d = S::kModel};
-    bind_scales<F>(e, m.embedding.scales);
-    if (auto r = batch.dispatch(k.embed, e, std::size_t(rows)); !r) return r;
-    for (std::size_t l = 0; l < m.layers.size(); ++l) {
+    if (first == 0) {
+        EmbedRowsArgs<F> e{
+            .x = b.x, .w = m.embedding.w, .scales = {}, .tokens = m.tokens, .count = count, .d = S::kModel};
+        bind_scales<F>(e, m.embedding.scales);
+        if (auto r = batch.dispatch(k.embed, e, std::size_t(rows)); !r) return r;
+    }
+    for (std::size_t l = first; l < last; ++l) {
         const bool even = l % 2 == 0;
         if (auto r = encode_prefill_layer<F>(batch, k, m.layers[l], b, rows, even ? b.x : b.y, even ? b.y : b.x); !r)
             return r;
     }
-    const auto& last = m.layers.size() % 2 == 0 ? b.x : b.y;
+    if (last < m.layers.size()) return {};
+    const auto& out = m.layers.size() % 2 == 0 ? b.x : b.y;
     if (auto r =
-            batch.dispatch(k.copy, {.y = m.x, .x = last, .offset = (count - 1) * S::kModel}, std::size_t(S::kModel));
+            batch.dispatch(k.copy, {.y = m.x, .x = out, .offset = (count - 1) * S::kModel}, std::size_t(S::kModel));
         !r) {
         return r;
     }
     if (auto r = encode_lm_head<F>(batch, tk, m, m.x); !r) return r;
     return encode_pick(batch, tk, m, count - 1);
+}
+
+// Run it, in several submissions if it's long: a long prompt through a large model takes seconds, and the GPU can't
+// draw the screen in the middle of a submission.
+template <Format F, class Device, class Kernels, class TokenKernels, class Model, class Buffers>
+std::expected<void, std::string> run_prefill(const Device& dev, const Kernels& k, const TokenKernels& tk,
+                                             const Model& m, const Buffers& b, int count) {
+    using S = typename Kernels::shape;
+    // A layer's multiply-adds are about 16 rows * kModel^2. Few enough per submission for 10 to 20 ms on a laptop,
+    // where the gaps between submissions still cost nothing.
+    constexpr long long kWork = 1LL << 31;
+    const long long layer = (long long)prefill_rows(count) * S::kModel * S::kModel;
+    const auto group = std::size_t(std::clamp(kWork / layer, 1LL, (long long)m.layers.size()));
+    Submissions in_flight(dev, 2);
+    for (std::size_t l = 0; l < m.layers.size(); l += group) {
+        auto r =
+            in_flight.submit([&](auto& batch) { return encode_prefill<F>(batch, k, tk, m, b, count, l, l + group); });
+        if (!r) return r;
+    }
+    return in_flight.wait_all();
 }
 
 }  // namespace plgpu_kernels

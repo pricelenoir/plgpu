@@ -19,7 +19,7 @@ template <Format F>
 struct EmbedArgs {
     plgpu::out<float> x;        // [d]
     plgpu::in<storage_t<F>> w;  // the embedding table [vocab, d] in format F
-    plgpu::in<float> scales;    // q8/q4 only
+    plgpu::in<scale_t> scales;  // q8/q4 only
     plgpu::in<int> tokens;      // token ids
     plgpu::uniform<int> t;      // which token: x = table row tokens[t]
     plgpu::uniform<int> d;
@@ -45,7 +45,7 @@ template <Format F>
 struct EmbedRowsArgs {
     plgpu::out<float> x;  // [rows, d]
     plgpu::in<storage_t<F>> w;
-    plgpu::in<float> scales;  // q8/q4 only
+    plgpu::in<scale_t> scales;  // q8/q4 only
     plgpu::in<int> tokens;
     plgpu::uniform<int> count;  // prompt tokens
     plgpu::uniform<int> d;

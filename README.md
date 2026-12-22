@@ -187,7 +187,8 @@ complete tuner.
 
 ## Run a language model
 
-[`examples/llm/`](examples/llm/llm.cpp) generates text with Qwen3-0.6B or Llama 3.2 1B, from Hugging Face's files:
+[`examples/llm/`](examples/llm/llm.cpp) generates text with Qwen3-0.6B, Qwen3-8B or Llama 3.2 1B, from Hugging Face's
+files:
 
 ```sh
 mkdir -p third_party/qwen3-0.6b
@@ -196,6 +197,9 @@ for f in tokenizer.json model.safetensors; do
 done
 ./build/default/llm third_party/qwen3-0.6b "What is the capital of France?"
 ```
+
+For [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B), download `tokenizer.json` and all five `.safetensors` files (16 GB),
+and run it with `--format q4`, which takes about 5 GB of memory plus the context.
 
 Llama needs the same two files from
 [meta-llama/Llama-3.2-1B-Instruct](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), after accepting its license

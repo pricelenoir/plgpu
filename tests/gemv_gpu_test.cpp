@@ -127,7 +127,7 @@ bool check_decode(const mr::Device& dev) {
         report("  gemv_residual", n, kk, max_scaled_error(y.span(), ref));
 
         if (n % 2 == 0) {  // gate/up pairs: rows 2i and 2i + 1
-            run(*swiglu, a, std::size_t(n / 2));
+            run(*swiglu, a, k::decode_programs<F>(n));
             std::vector<double> act(n / 2);
             for (int i = 0; i < n / 2; ++i) {
                 const double gate = dots[2 * i], up = dots[2 * i + 1];

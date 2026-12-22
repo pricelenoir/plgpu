@@ -224,22 +224,30 @@ bool run_prefill(const char* name, const Device& dev) {
         std::println("FAIL {} prefill load: {}", name, !dk ? dk.error() : pk.error());
         return false;
     }
+    // A prompt and caches past kDecodeMaxLen, on the small model only: the step it's compared with runs once per token.
+    constexpr int kLongPrompt = 1100;
+    constexpr bool kLong =
+        S::kModel < 1024 && Fmt == k::Format::f32 &&
+        (plgpu_test::kIsMetal<Device> || plgpu_test::kIsWebGpu<Device> || plgpu_test::kIsOpenCl<Device>);
+    constexpr int kMaxLen = kLong ? k::prefill_rows(kLongPrompt) : k::kDecodeMaxLen;
+    std::vector<int> prompts{1, 40, 64, 100};
+    if (kLong) prompts.push_back(kLongPrompt);
     std::mt19937 rng(7);
     std::vector<llm::LayerWeights> weights;
     for (int l = 0; l < kLayers; ++l) weights.push_back(random_layer<S>(rng));
-    const k::RopeTables tables = k::rope_tables(S::rope_frequencies(), k::kDecodeMaxLen);
+    const k::RopeTables tables = k::rope_tables(S::rope_frequencies(), kMaxLen);
     using Buffers = decltype(k::make_decode_buffers<Fmt, S, C.kv_cache>(dev));
     auto make = [&] {
         std::vector<Buffers> ls;
         for (int l = 0; l < kLayers; ++l) {
-            ls.push_back(k::make_decode_buffers<Fmt, S, C.kv_cache>(dev));
+            ls.push_back(k::make_decode_buffers<Fmt, S, C.kv_cache>(dev, kMaxLen));
             llm::upload_layer<S, Fmt>(dev, ls.back(), weights[std::size_t(l)], tables);
         }
         return ls;
     };
-    auto pb = k::make_prefill_buffers<S, C>(dev, 128);
+    auto pb = k::make_prefill_buffers<S, C>(dev, kLong ? kLongPrompt : 128);
     bool ok = true;
-    for (int prompt : {1, 40, 64, 100}) {
+    for (int prompt : prompts) {
         auto by_step = make(), by_prefill = make();
         const int rows = k::prefill_rows(prompt);
         std::vector<float> x = random(std::size_t(prompt) * S::kModel, -1.0f, 1.0f, rng);
@@ -289,8 +297,8 @@ bool run_prefill(const char* name, const Device& dev) {
                 Vec gc;
                 for (int d = 0; d < S::kKvHeads * S::kHeadDim; ++d) {
                     for (int j = 0; j < prompt; ++j) {
-                        ga.push_back(a[std::size_t(d) * k::kDecodeMaxLen + std::size_t(j)]);
-                        gc.push_back(c[std::size_t(d) * k::kDecodeMaxLen + std::size_t(j)]);
+                        ga.push_back(a[std::size_t(d) * kMaxLen + std::size_t(j)]);
+                        gc.push_back(c[std::size_t(d) * kMaxLen + std::size_t(j)]);
                     }
                 }
                 worst = plgpu_test::worse(worst, plgpu_test::max_scaled_error(ga, gc));

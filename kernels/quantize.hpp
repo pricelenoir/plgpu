@@ -4,6 +4,7 @@
 #include "gemv.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,7 @@ namespace plgpu_kernels {
 template <Format F>
 struct HostWeights {
     std::vector<storage_t<F>> w;
-    std::vector<float> scales;  // empty for f32/bf16
+    std::vector<scale_t> scales;  // empty for f32/bf16
 };
 
 // q4 for one block of 32 weights: levels in [-8, 7] and the scale to multiply them by. Tries scales from 0.6 to 1.175
@@ -34,19 +35,16 @@ inline float quantize_q4_block(const float (&w)[kQuantBlock], int (&levels)[kQua
     float scale = 1.0f, best = -1.0f;
     for (int step = 24; step < 48; ++step) {
         const float inverse = -8.0f / peak * (40.0f / float(step));
+        // Loops the compiler turns into vector code, so each does one thing; + 8.5 and truncate is round to nearest.
         int q[kQuantBlock], squares = 0;
+        for (int i = 0; i < kQuantBlock; ++i) q[i] = std::clamp(int(w[i] * inverse + 8.5f), 0, 15) - 8;
+        for (int x : q) squares += x * x;
         // Eight partial sums: floating-point addition isn't associative, so the compiler won't split one sum itself.
         constexpr int kLanes = 8;
-        float sums[kLanes] = {};
+        float sums[kLanes] = {}, dot = 0;
         for (int i = 0; i < kQuantBlock; i += kLanes) {
-            for (int l = 0; l < kLanes; ++l) {
-                // + 8.5 and truncate: round to nearest, without a call to round().
-                q[i + l] = int(std::min(15.0f, std::max(0.0f, w[i + l] * inverse + 8.5f))) - 8;
-                sums[l] += float(q[i + l]) * w[i + l];
-            }
+            for (int l = 0; l < kLanes; ++l) sums[l] += float(q[i + l]) * w[i + l];
         }
-        for (int x : q) squares += x * x;
-        float dot = 0;
         for (float x : sums) dot += x;
         const float explained = dot * dot / float(squares);  // squares > 0: the peak's level isn't 0
         if (explained > best) {
@@ -76,8 +74,8 @@ HostWeights<F> quantize_values(const std::vector<float>& src) {
             const auto block = std::span(src).subspan(b * kBlock, std::min(kBlock, count - b * kBlock));
             float peak = 0;
             for (float x : block) peak = std::max(peak, std::abs(x));
-            const float scale = peak == 0 ? 1.0f : peak / 127;
-            out.scales[b] = scale;
+            out.scales[b] = scale_t::from_float(peak == 0 ? 1.0f : peak / 127);
+            const float scale = out.scales[b].to_float();
             for (std::size_t i = 0; i < block.size(); ++i)
                 out.w[b * kBlock + i] =
                     static_cast<std::int8_t>(std::clamp(std::lround(block[i] / scale), -128L, 127L));
@@ -88,20 +86,25 @@ HostWeights<F> quantize_values(const std::vector<float>& src) {
                 float block[kBlock] = {};  // a short last block is padded with zeros
                 int levels[kBlock];
                 std::copy_n(src.begin() + std::ptrdiff_t(b * kBlock), std::min(kBlock, count - b * kBlock), block);
-                out.scales[b] = quantize_q4_block(block, levels);
+                out.scales[b] = scale_t::from_float(quantize_q4_block(block, levels));
                 for (std::size_t i = b * kBlock; i < std::min(count, (b + 1) * kBlock); ++i) {
                     // Two weights per byte, the even one in the low half.
                     out.w[i / 2] |= static_cast<std::uint8_t>((levels[i % kBlock] + 8) << (i % 2 * 4));
                 }
             }
         };
-        // A block has 16 bytes and a scale of its own, so threads can take separate ranges of blocks.
+        // A block has 16 bytes and a scale of its own, so threads can share the blocks out. In small pieces, taken as
+        // each thread gets to them: equal shares would leave the fast cores waiting for the slow ones.
+        constexpr std::size_t kPiece = 4096;
         const std::size_t blocks = out.scales.size();
-        const std::size_t threads = blocks < 4096 ? 1 : std::max(1u, std::thread::hardware_concurrency());
+        std::atomic<std::size_t> next = 0;
+        auto work = [&] {
+            for (std::size_t b; (b = next.fetch_add(kPiece)) < blocks;) quantize(b, std::min(b + kPiece, blocks));
+        };
+        const std::size_t threads = std::min<std::size_t>(blocks / kPiece, std::thread::hardware_concurrency());
         std::vector<std::jthread> workers;
-        for (std::size_t t = 1; t < threads; ++t)
-            workers.emplace_back(quantize, blocks * t / threads, blocks * (t + 1) / threads);
-        quantize(0, blocks / threads);
+        for (std::size_t t = 1; t < threads; ++t) workers.emplace_back(work);
+        work();
     }
     return out;
 }

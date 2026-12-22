@@ -138,7 +138,7 @@ int main() {
         const auto h = quantize<F>(kN, kK, 11);
         const auto kernel = std::make_shared<cu::Kernel<k::gemv<F>>>(or_die(dev.load<k::gemv<F>>()));
         const auto w = std::make_shared<cu::TypedBuffer<k::storage_t<F>>>(uploaded(dev, h.w));
-        const auto scales = std::make_shared<cu::TypedBuffer<float>>(uploaded(dev, h.scales));
+        const auto scales = std::make_shared<cu::TypedBuffer<k::scale_t>>(uploaded(dev, h.scales));
         rows.push_back({plgpu::kernel_name<k::gemv<F>>(), double(kN) * kK * k::kBytesPerWeight<F>, false,
                         timed(dev,
                               [&, kernel, w, scales](Batch& b) {

@@ -151,7 +151,7 @@ int main() {
         k::quantize_values<k::Format::q4>(std::vector<float>(40, 0.0f)).w == std::vector<unsigned char>(20, 0x88);
     for (std::size_t i = 0; i < odd.size(); ++i) {
         const int level = (packed.w[i / 2] >> (i % 2 * 4) & 15) - 8;
-        close = close && std::abs(float(level) * packed.scales[0] - odd[i]) < 0.15f;
+        close = close && std::abs(float(level) * packed.scales[0].to_float() - odd[i]) < 0.15f;
     }
     report(close, "q4: zeros, and a last block of 5 weights");
 
@@ -182,6 +182,20 @@ int main() {
     report(st && st->read("a", {1}) == std::vector{1.5f} && st->read("b", {2}) == std::vector{-2.0f, 1.0f},
            "safetensors: F32 and BF16 values");
     report(st && !st->read("a", {2}) && !st->read("c", {1}), "safetensors: wrong shape and missing tensor are errors");
+
+    // A checkpoint in two files.
+    const std::string dir = temp_file("") + ".dir";
+    std::filesystem::create_directory(dir);
+    for (const char* name : {"a", "b"}) {
+        std::ofstream(dir + "/" + name + ".safetensors", std::ios::binary)
+            << tensors(std::string(R"({")") + name + R"(":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})",
+                       std::string(name[0] == 'a' ? "\0\0\xc0\x3f" : "\0\0\0\xc0", 4));
+    }
+    auto split = llm::SafeTensors::open(dir);
+    report(split && split->read("a", {1}) == std::vector{1.5f} && split->read("b", {1}) == std::vector{-2.0f},
+           "safetensors: tensors split over two files");
+    std::filesystem::remove_all(dir);
+    report(!llm::SafeTensors::open(dir), "safetensors: a missing directory is an error");
 
     std::filesystem::remove(temp_file(""));
     return plgpu_test::finish(ok);

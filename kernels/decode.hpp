@@ -22,7 +22,7 @@
 
 namespace plgpu_kernels {
 
-inline constexpr int kDecodeMaxLen = 1024;  // KV cache positions
+inline constexpr int kDecodeMaxLen = 1024;  // KV cache positions, unless the caller asks for another number
 // The head dimension is a template parameter of every kernel here (64 for BlockShape and Llama, 128 for Qwen3),
 // compile-time so the dot products unroll during tracing.
 
@@ -160,7 +160,7 @@ constexpr void decode_scores(plgpu::program<32>& t, const DecodeScoresArgsT<P>& 
 // into the weighted sum. Grid: (block of kValueDims dims, pair); one simdgroup per program.
 // Pass 1: each head's row max, from decode_scores' key-block maxima, which saves re-reading both score rows.
 // Pass 2: e_h = exp(s_h - max_h), and running sums of e_h and of e_h * v_d. Each V tile is loaded once and used by both
-// heads; a scores row is 4 KB at most and stays in cache. Then
+// heads; a scores row is 4 bytes per position and stays in cache. Then
 // out = (sum e v) / (sum e); no normalized probabilities are ever stored.
 // Each pass runs whole tiles unmasked, then one masked tail tile (gemv_rows' structure): a masked load is a select
 // per element, and this kernel is bound by per-element work.
@@ -192,7 +192,7 @@ constexpr void decode_values(plgpu::program<32>& t, const DecodeValuesArgsT<P>& 
         return ok ? t.load(p.scores, row(head) + j, *ok, fill) : t.load(p.scores, row(head) + j);
     };
 
-    // Each head's row max from decode_scores' key-block maxima: ceil(n / 32) values, one tile at max_len <= 1024,
+    // Each head's row max from decode_scores' key-block maxima: ceil(n / 32) values, one tile up to n = 1024,
     // instead of a pass over both score rows.
     auto blocks = p.max_len / kScoreKeys, used = (n + kScoreKeys - 1) / kScoreKeys;
     auto block_max = [&](int head, const plgpu::value& b) {

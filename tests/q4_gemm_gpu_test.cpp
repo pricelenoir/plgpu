@@ -148,7 +148,7 @@ bool check_stored(const Device& dev, const char* backend, int m, int kk, int n) 
     }
     auto x = uploaded(dev, xh), w = uploaded(dev, h.w), y = dev.template buffer<float>(std::size_t(m) * n);
     k::GemmStoredArgs<F, k::Precision::f16> args{.c = y, .a = x, .w = w, .scales = {}, .m = m, .n = n, .k = kk};
-    auto scales = uploaded(dev, h.scales.empty() ? std::vector<float>{0.0f} : h.scales);
+    auto scales = uploaded(dev, h.scales.empty() ? std::vector<k::scale_t>(1) : h.scales);
     k::bind_scales<F>(args, scales);
     const auto r = dev.dispatch(*gemm, args, typename Device::Groups{std::size_t(m / BM), std::size_t(n / BN), 1});
     if (!r) {
