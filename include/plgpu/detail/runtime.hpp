@@ -89,6 +89,18 @@ struct Groups {
     std::size_t x = 1, y = 1, z = 1;
 };
 
+// The largest workgroup count per grid dimension WebGPU guarantees (maxComputeWorkgroupsPerDimension).
+inline constexpr std::size_t kMaxWebGpuGroups = 65535;
+
+// WebGPU's grid for a 1-D dispatch of `count` threads (elementwise) or programs: folded into (x, y) to stay under the
+// limit. The shader's plgpu_count stops the excess.
+template <auto K>
+constexpr Groups folded_grid(std::size_t count) {
+    const std::size_t groups = groups_for<K>(count);
+    const std::size_t x = std::max<std::size_t>(1, std::min(groups, kMaxWebGpuGroups));
+    return {x, (groups + x - 1) / x, 1};
+}
+
 struct WallClockTiming {
     double seconds;  // from the batch's creation to the end of its work, on the host's clock
 };

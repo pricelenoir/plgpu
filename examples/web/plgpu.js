@@ -1,0 +1,215 @@
+// Replays the token loop that export.cpp recorded, on WebGPU.
+
+const UNIFORM_STRIDE = 256; // WebGPU's default minUniformBufferOffsetAlignment
+const CHUNK = 8; // tokens submitted between reads
+
+export class Model {
+  // `dir` holds web_export's files. progress(bytes loaded, bytes in all) is called as the weights arrive.
+  static async load(dir, progress = () => {}) {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter) throw new Error("This browser has no WebGPU. Try a current Chrome or Edge.");
+    const info = await (await get(`${dir}/model.json`)).json();
+    const largest = Math.max(...info.buffers.map(([bytes]) => bytes));
+    const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;
+    if (largest > Math.min(maxStorageBufferBindingSize, maxBufferSize)) {
+      throw new Error(`This GPU's buffers are too small: the model needs ${largest} bytes in one.`);
+    }
+    const wanted = adapter.features.has("subgroups") ? ["subgroups"] : [];
+    const device = await adapter.requestDevice({
+      requiredFeatures: wanted,
+      requiredLimits: { maxStorageBufferBindingSize, maxBufferSize },
+    });
+    const model = new Model(device, info);
+    device.addEventListener("uncapturederror", (e) => (model.error ??= e.error.message));
+    device.lost.then((e) => (model.error ??= `The GPU device was lost: ${e.message}`));
+    model.subgroups = wanted.length > 0 && (await subgroupsFit(device));
+    await Promise.all([model.#compile(), model.#loadWeights(`${dir}/model.bin`, progress)]);
+    model.#check();
+    return model;
+  }
+
+  constructor(device, info) {
+    this.device = device;
+    this.info = info;
+    this.position = 0; // tokens in the KV caches
+    const { STORAGE, COPY_SRC, COPY_DST, UNIFORM, MAP_READ } = GPUBufferUsage;
+    this.buffers = info.buffers.map(
+      ([size]) => size && device.createBuffer({ size, usage: STORAGE | COPY_SRC | COPY_DST }),
+    );
+    this.readback = device.createBuffer({ size: 4 * CHUNK, usage: MAP_READ | COPY_DST });
+    // Every dispatch that follows one sequence of variants has the same uniforms, so they share a sequence's slots.
+    this.slots = 0;
+    this.firstSlot = info.sequences.map((sequence) => {
+      const first = this.slots;
+      this.slots += info.variants[sequence[0]][4].length;
+      return first;
+    });
+    this.uniforms = device.createBuffer({ size: this.slots * UNIFORM_STRIDE, usage: UNIFORM | COPY_DST });
+    this.uniformData = new Uint32Array((this.slots * UNIFORM_STRIDE) / 4);
+    this.bindGroups = new Map();
+  }
+
+  async #compile() {
+    this.pipelines = {};
+    const jobs = Object.entries(this.info.kernels).flatMap(([name, sources]) =>
+      sources[this.subgroups ? "subgroups" : "plain"].map(async (code, aligned) => {
+        if (!code) return;
+        const entryPoint = aligned ? `${name}_aligned` : name;
+        const module = this.device.createShaderModule({ code: this.subgroups ? `enable subgroups;\n${code}` : code });
+        this.pipelines[entryPoint] = await this.device.createComputePipelineAsync({
+          layout: "auto",
+          compute: { module, entryPoint },
+        });
+      }),
+    );
+    await Promise.all(jobs);
+  }
+
+  async #loadWeights(url, progress) {
+    // The parts of the file in order, each with the buffers it fills.
+    const parts = new Map();
+    this.info.buffers.forEach(([bytes, offset], i) => {
+      if (offset < 0) return;
+      if (!parts.has(offset)) parts.set(offset, { bytes, buffers: [] });
+      parts.get(offset).buffers.push(this.buffers[i]);
+    });
+    const total = [...parts.values()].reduce((sum, p) => sum + p.bytes, 0);
+    const reader = (await get(url)).body.getReader();
+    let chunk = new Uint8Array(0);
+    let loaded = 0;
+    for (const [, { bytes, buffers }] of [...parts].sort(([a], [b]) => a - b)) {
+      const data = new Uint8Array(bytes);
+      for (let filled = 0; filled < bytes; ) {
+        if (chunk.length === 0) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error("The weights file is shorter than expected.");
+          chunk = value;
+        }
+        const n = Math.min(chunk.length, bytes - filled);
+        data.set(chunk.subarray(0, n), filled);
+        chunk = chunk.subarray(n);
+        filled += n;
+        loaded += n;
+        progress(loaded, total);
+      }
+      for (const buffer of buffers) this.device.queue.writeBuffer(buffer, 0, data);
+    }
+  }
+
+  #check() {
+    if (this.error) throw new Error(this.error);
+  }
+
+  #bindGroup(i, pipeline, aligned, uniforms) {
+    const key = 2 * i + aligned;
+    if (!this.bindGroups.has(key)) {
+      const [, sequence, buffers] = this.info.dispatches[i];
+      const entries = buffers.map(([binding, id]) => ({ binding, resource: { buffer: this.buffers[id] } }));
+      uniforms.forEach(([binding], j) => {
+        const offset = (this.firstSlot[sequence] + j) * UNIFORM_STRIDE;
+        entries.push({ binding, resource: { buffer: this.uniforms, offset, size: 16 } });
+      });
+      const layout = pipeline.getBindGroupLayout(0);
+      this.bindGroups.set(key, this.device.createBindGroup({ layout, entries }));
+    }
+    return this.bindGroups.get(key);
+  }
+
+  // Run the token at position t; with `sample`, also pick the next one.
+  #step(t, sample) {
+    const { sequences, variants, dispatches, prompt_dispatches } = this.info;
+    sequences.forEach((sequence, s) => {
+      variants[sequence[t]][4].forEach(([, value], j) => {
+        this.uniformData[((this.firstSlot[s] + j) * UNIFORM_STRIDE) / 4] = value;
+      });
+    });
+    // Queue writes and submissions run in order, so each token sees its own uniforms.
+    this.device.queue.writeBuffer(this.uniforms, 0, this.uniformData);
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    for (let i = 0; i < (sample ? dispatches.length : prompt_dispatches); i++) {
+      const [kernel, sequence] = dispatches[i];
+      const [aligned, x, y, z, uniforms] = variants[sequences[sequence][t]];
+      const pipeline = this.pipelines[aligned ? `${kernel}_aligned` : kernel];
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, this.#bindGroup(i, pipeline, aligned, uniforms));
+      pass.dispatchWorkgroups(x, y, z);
+    }
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  async #read(first, count) {
+    const encoder = this.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(this.buffers[this.info.tokens], 4 * first, this.readback, 0, 4 * count);
+    this.device.queue.submit([encoder.finish()]);
+    await this.readback.mapAsync(GPUMapMode.READ, 0, 4 * count);
+    const ids = [...new Int32Array(this.readback.getMappedRange(0, 4 * count))];
+    this.readback.unmap();
+    this.#check();
+    return ids;
+  }
+
+  // Add `prompt` (token ids) to the context and generate up to an end token, `maxTokens` or a full context. Yields
+  // arrays of token ids. Returning early from the loop over them stops the generation.
+  async *generate(prompt, maxTokens = Infinity) {
+    const { positions, end } = this.info;
+    let t = this.position;
+    if (prompt.length === 0) throw new Error("The prompt is empty.");
+    if (t + prompt.length >= positions) throw new Error(`The context is full (${positions} tokens).`);
+    this.device.queue.writeBuffer(this.buffers[this.info.tokens], 4 * t, new Int32Array(prompt));
+    const last = t + prompt.length - 1;
+    while (t < last) this.#step(t++, false);
+    const stop = Math.min(positions - 1, last + maxTokens);
+    while (t < stop) {
+      const first = t;
+      while (t < Math.min(first + CHUNK, stop)) this.#step(t++, true);
+      let ids = await this.#read(first + 1, t - first);
+      const at = ids.findIndex((id) => end.includes(id));
+      if (at >= 0) ids = ids.slice(0, at);
+      this.position = first + 1 + ids.length; // what a next prompt overwrites from
+      if (ids.length > 0) yield ids;
+      if (at >= 0) return;
+    }
+  }
+
+  reset() {
+    this.position = 0;
+  }
+}
+
+async function get(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status} ${response.statusText}`);
+  return response;
+}
+
+// The subgroup shaders need subgroups of at least 32 threads, numbered in order within a workgroup. WebGPU promises
+// neither, so ask the GPU.
+async function subgroupsFit(device) {
+  const code = `enable subgroups;
+@group(0) @binding(0) var<storage, read_write> ok: array<u32>;
+@compute @workgroup_size(256)
+fn probe(@builtin(local_invocation_index) lid: u32, @builtin(subgroup_invocation_id) lane: u32,
+         @builtin(subgroup_size) size: u32) {
+  ok[lid] = select(0u, 1u, size >= 32u && lane == lid % size);
+}`;
+  const { STORAGE, COPY_SRC, COPY_DST, MAP_READ } = GPUBufferUsage;
+  const flags = device.createBuffer({ size: 1024, usage: STORAGE | COPY_SRC });
+  const readback = device.createBuffer({ size: 1024, usage: MAP_READ | COPY_DST });
+  const pipeline = device.createComputePipeline({
+    layout: "auto",
+    compute: { module: device.createShaderModule({ code }), entryPoint: "probe" },
+  });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  const entries = [{ binding: 0, resource: { buffer: flags } }];
+  pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+  pass.dispatchWorkgroups(1);
+  pass.end();
+  encoder.copyBufferToBuffer(flags, 0, readback, 0, 1024);
+  device.queue.submit([encoder.finish()]);
+  await readback.mapAsync(GPUMapMode.READ);
+  return new Uint32Array(readback.getMappedRange()).every((flag) => flag === 1);
+}

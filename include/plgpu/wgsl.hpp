@@ -91,13 +91,13 @@ constexpr bool is_narrow(Type t) { return t == Type::i8 || t == Type::u8 || t ==
 // The element type of a storage array holding plgpu type t.
 constexpr std::string_view storage_type(Type t) { return is_narrow(t) ? "u32" : value_type(t); }
 
-// By detail::type_index, and reduction kind.
+// By detail::type_index, and reduction kind. plgpu_float: see put_float_helper.
 constexpr std::string_view kTypeSuffix[3] = {"", "_i32", "_u32"};
 constexpr std::string_view kTypeNames[3] = {"f32", "i32", "u32"};
 constexpr std::string_view kSubgroupOps[3] = {"subgroupAdd", "subgroupMax", "subgroupMin"};
 constexpr std::string_view kIdentity[3][3] = {{"0.0f", "0i", "0u"},
-                                              {"bitcast<f32>(0xff800000u)", "(-2147483647i - 1i)", "0u"},
-                                              {"bitcast<f32>(0x7f800000u)", "2147483647i", "4294967295u"}};
+                                              {"plgpu_float(0xff800000u)", "(-2147483647i - 1i)", "0u"},
+                                              {"plgpu_float(0x7f800000u)", "2147483647i", "4294967295u"}};
 // OpenCL C spellings: no `i` suffix; as_float reinterprets bits (OpenCL C 1.2 §6.2.4.2).
 constexpr std::string_view kIdentityCl[3][3] = {{"0.0f", "0", "0u"},
                                                 {"as_float(0xff800000u)", "(-2147483647 - 1)", "0u"},
@@ -109,7 +109,7 @@ constexpr std::string literal(const Node& n, bool cl = false) {
         case Type::f32: {
             const auto bits = std::bit_cast<std::uint32_t>(n.imm_f);
             if ((bits & 0x7f800000u) == 0x7f800000u) {  // inf or NaN: WGSL has no literal for them
-                return std::string(cl ? "as_float(" : "bitcast<f32>(") + detail::format_hex(bits) + "u)";
+                return std::string(cl ? "as_float(" : "plgpu_float(") + detail::format_hex(bits) + "u)";
             }
             const std::string s = detail::format_float(n.imm_f) + "f";
             return s.starts_with('-') ? "(" + s + ")" : s;
@@ -124,6 +124,15 @@ constexpr std::string literal(const Node& n, bool cl = false) {
             return s.starts_with('-') ? "(" + s + ")" : s;
         }
     }
+}
+
+// An infinity or NaN is written plgpu_float(<its bits>). WGSL rejects a constant expression that isn't finite, bitcast
+// included, and a call to a function isn't one. Adds that function to a module that calls it.
+constexpr void put_float_helper(detail::text& out) {
+    if (out.view().find("plgpu_float(") == std::string_view::npos) return;
+    out +=
+        "\n// Infinities go through a function: WGSL allows no constant that isn't finite.\n"
+        "fn plgpu_float(bits: u32) -> f32 { return bitcast<f32>(bits); }\n";
 }
 
 constexpr bool is_reserved(std::string_view name) {
@@ -2729,7 +2738,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                 // workgroup memory: every thread writes its partial, and after a barrier combines its row's G entries.
                 const bool is_max = n.op == Op::row_max;
                 define(i, /*mutable_scalar=*/true);
-                body += is_max ? (cl ? "as_float(0xff800000u);\n" : "bitcast<f32>(0xff800000u);\n") : "0.0f;\n";
+                body += is_max ? (cl ? "as_float(0xff800000u);\n" : "plgpu_float(0xff800000u);\n") : "0.0f;\n";
                 accumulate(static_cast<int>(i), n.a, is_max ? 1 : 0);
                 if (rows_g >
                     1) {  // combine the row's G partials: a helper, so the body is the same with or without subgroups
@@ -3492,6 +3501,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
         if (uses_tid) out += "  let tid = plgpu_lid;\n";
         out += body.view();
         out += "}\n";
+        put_float_helper(out);
         return out;
     };
     // OpenCL C: kernel arguments in member order (the runtime sets argument i to member i), the local arrays at the top

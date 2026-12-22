@@ -242,11 +242,30 @@ plgpu_test(decode_gpu_test tests/decode_gpu_test.cpp ${all_backends})  # decode 
 plgpu_test(token_loop_gpu_test tests/token_loop_gpu_test.cpp ${all_backends})  # sampling on the GPU, several layers
 plgpu_test(sampling_gpu_test tests/sampling_gpu_test.cpp ${all_backends})  # temperature, top-k, top-p
 plgpu_test(llm_gpu_test tests/llm_gpu_test.cpp ${all_backends})  # Qwen3's layer, and one of Llama's kind
+# single_include/plgpu.hpp is what tools/single_header.py makes of include/, and compiles on its own.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(NAME single_header_is_current
+           COMMAND sh -c "${Python3_EXECUTABLE} tools/single_header.py | cmp - single_include/plgpu.hpp"
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+add_test(NAME single_header_compiles
+         COMMAND sh -c "mkdir -p ${CMAKE_CURRENT_BINARY_DIR}/single/plgpu && \
+                        cp single_include/plgpu.hpp ${CMAKE_CURRENT_BINARY_DIR}/single/plgpu/ && \
+                        for s in metal wgsl opencl cuda; do ${CMAKE_CXX_COMPILER} -std=c++26 -freflection -fsyntax-only \
+                        -DSHADER=$s -I${CMAKE_CURRENT_BINARY_DIR}/single examples/compiler_explorer.cpp || exit 1; done"
+         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 plgpu_test(tune_gpu_test tests/tune_gpu_test.cpp ${all_backends})  # plgpu/tune.hpp
 if(gpu_backends)
   plgpu_test(flash_gpu_test tests/flash_gpu_test.cpp ${gpu_backends})  # 2048 tokens: too slow on the emulator
   plgpu_program(llm examples/llm/llm.cpp ${gpu_backends})  # generate text with Qwen3-0.6B or Llama 3.2 1B
   plgpu_program(llm_profile bench/llm_profile.cpp ${gpu_backends})  # the time of each of its kernels
+endif()
+
+plgpu_program(web_export examples/web/export.cpp plgpu)  # the browser demo's shaders, dispatches and weights
+find_program(NODE node)
+if(NODE)
+  add_test(NAME web_tokenizer_test COMMAND ${NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/web_tokenizer_test.mjs)
 endif()
 
 # webgpu_gpu_test.cpp checks every kernel on one runtime. On a Mac it also compares flash attention with Metal's.

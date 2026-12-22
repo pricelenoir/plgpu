@@ -72,9 +72,6 @@ struct ErrorSink {
     std::string take() { return std::exchange(messages, {}); }
 };
 
-// The largest workgroup count per grid dimension WebGPU guarantees (maxComputeWorkgroupsPerDimension).
-inline constexpr std::size_t kMaxGroupsPerDim = 65535;
-
 }  // namespace detail
 
 template <class T>
@@ -97,9 +94,7 @@ struct DispatchTiming {
 
 class Device {
 public:
-    struct Groups {
-        std::size_t x = 1, y = 1, z = 1;
-    };
+    using Groups = plgpu::detail::Groups;
 
     struct Options {
         // Use the optional subgroups feature for reductions when the adapter has it and its subgroups are at least 32
@@ -307,8 +302,9 @@ public:
     std::expected<DispatchTiming, std::string> dispatch(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
                                                         std::size_t count, int repeat = 1) const {
         Batch b = batch();
-        // Fold a 1-D grid into (x, y): at most 65535 workgroups per dimension; plgpu_count stops the excess.
-        if (auto e = b.encode(kernel, args, folded_grid<K>(count), static_cast<std::uint32_t>(count), repeat); !e) {
+        if (auto e =
+                b.encode(kernel, args, plgpu::detail::folded_grid<K>(count), static_cast<std::uint32_t>(count), repeat);
+            !e) {
             return std::unexpected(e.error());
         }
         return b.run();
@@ -472,14 +468,6 @@ fn subgroup_probe(@builtin(local_invocation_index) lid: u32, @builtin(subgroup_i
         return group;
     }
 
-    // The grid for `count` threads (elementwise) or programs (1-D program kernel), folded under 65535 per dimension.
-    template <auto K>
-    static Groups folded_grid(std::size_t count) {
-        const std::size_t groups = plgpu::detail::groups_for<K>(count);
-        const std::size_t x = std::max<std::size_t>(1, std::min(groups, detail::kMaxGroupsPerDim));
-        return {x, (groups + x - 1) / x, 1};
-    }
-
 public:
     // Many dispatches, one submission: one compute pass, in which each dispatch is its own usage scope, so its storage
     // writes are visible to the next dispatch (WebGPU spec, usage scopes).
@@ -489,7 +477,7 @@ public:
         template <auto K>
         std::expected<void, std::string> dispatch(const Kernel<K>& kernel, const plgpu::args_of<K>& args,
                                                   std::size_t count) {
-            return encode(kernel, args, folded_grid<K>(count), static_cast<std::uint32_t>(count), 1);
+            return encode(kernel, args, plgpu::detail::folded_grid<K>(count), static_cast<std::uint32_t>(count), 1);
         }
         template <auto K>
             requires(plgpu::detail::kernel_traits<decltype(K)>::threads > 0)
@@ -557,7 +545,7 @@ public:
         template <auto K>
         std::expected<void, std::string> encode(const Kernel<K>& kernel, const plgpu::args_of<K>& args, Groups groups,
                                                 std::uint32_t count, int repeat) {
-            if (std::max({groups.x, groups.y, groups.z}) > detail::kMaxGroupsPerDim) {
+            if (std::max({groups.x, groups.y, groups.z}) > plgpu::detail::kMaxWebGpuGroups) {
                 return std::unexpected("a WebGPU grid has at most 65535 workgroups per dimension");
             }
             auto group = dev_->make_bind_group(kernel, args, count, uniforms_);

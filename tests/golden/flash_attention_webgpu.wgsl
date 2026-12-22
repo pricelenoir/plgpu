@@ -53,7 +53,7 @@ fn flash_attention_webgpu(@builtin(workgroup_id) plgpu_wg: vec3<u32>, @builtin(n
   var v7: array<f32, 16>;
   v7[0] = 0.0f; v7[1] = 0.0f; v7[2] = 0.0f; v7[3] = 0.0f; v7[4] = 0.0f; v7[5] = 0.0f; v7[6] = 0.0f; v7[7] = 0.0f; v7[8] = 0.0f; v7[9] = 0.0f; v7[10] = 0.0f; v7[11] = 0.0f; v7[12] = 0.0f; v7[13] = 0.0f; v7[14] = 0.0f; v7[15] = 0.0f;
   let v8: u32 = v0 + u32(64);
-  var v9: f32 = bitcast<f32>(0xff800000u);
+  var v9: f32 = plgpu_float(0xff800000u);
   var v10: f32 = 0.0f;
   var v11: array<f32, 16>;
   v11[0] = v7[0]; v11[1] = v7[1]; v11[2] = v7[2]; v11[3] = v7[3]; v11[4] = v7[4]; v11[5] = v7[5]; v11[6] = v7[6]; v11[7] = v7[7]; v11[8] = v7[8]; v11[9] = v7[9]; v11[10] = v7[10]; v11[11] = v7[11]; v11[12] = v7[12]; v11[13] = v7[13]; v11[14] = v7[14]; v11[15] = v7[15];
@@ -108,8 +108,8 @@ fn flash_attention_webgpu(@builtin(workgroup_id) plgpu_wg: vec3<u32>, @builtin(n
     var v18: array<u32, 4>; v18[0] = v0 + (tid / 4u); v18[1] = v0 + (tid / 4u); v18[2] = v0 + (tid / 4u); v18[3] = v0 + (tid / 4u);
     var v19: array<bool, 4>; v19[0] = v17[0] <= v18[0]; v19[1] = v17[1] <= v18[1]; v19[2] = v17[2] <= v18[2]; v19[3] = v17[3] <= v18[3];
     var v20: array<f32, 4>; v20[0] = v16[0] * scale; v20[1] = v16[1] * scale; v20[2] = v16[2] * scale; v20[3] = v16[3] * scale;
-    var v21: array<f32, 4>; v21[0] = select(bitcast<f32>(0xff800000u), v20[0], v19[0]); v21[1] = select(bitcast<f32>(0xff800000u), v20[1], v19[1]); v21[2] = select(bitcast<f32>(0xff800000u), v20[2], v19[2]); v21[3] = select(bitcast<f32>(0xff800000u), v20[3], v19[3]);
-    var v22: f32 = bitcast<f32>(0xff800000u);
+    var v21: array<f32, 4>; v21[0] = select(plgpu_float(0xff800000u), v20[0], v19[0]); v21[1] = select(plgpu_float(0xff800000u), v20[1], v19[1]); v21[2] = select(plgpu_float(0xff800000u), v20[2], v19[2]); v21[3] = select(plgpu_float(0xff800000u), v20[3], v19[3]);
+    var v22: f32 = plgpu_float(0xff800000u);
     v22 = max(v22, v21[0]); v22 = max(v22, v21[1]); v22 = max(v22, v21[2]); v22 = max(v22, v21[3]);
     v22 = plgpu_row_max(v22, tid);
     let v23: f32 = max(v9, v22);
@@ -157,3 +157,6 @@ fn flash_attention_webgpu(@builtin(workgroup_id) plgpu_wg: vec3<u32>, @builtin(n
   var v37: array<f32, 16>; v37[0] = v11[0] / v10; v37[1] = v11[1] / v10; v37[2] = v11[2] / v10; v37[3] = v11[3] / v10; v37[4] = v11[4] / v10; v37[5] = v11[5] / v10; v37[6] = v11[6] / v10; v37[7] = v11[7] / v10; v37[8] = v11[8] / v10; v37[9] = v11[9] / v10; v37[10] = v11[10] / v10; v37[11] = v11[11] / v10; v37[12] = v11[12] / v10; v37[13] = v11[13] / v10; v37[14] = v11[14] / v10; v37[15] = v11[15] / v10;
   out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 0u] = v37[0]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 1u] = v37[1]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 2u] = v37[2]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 3u] = v37[3]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 4u] = v37[4]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 5u] = v37[5]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 6u] = v37[6]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 7u] = v37[7]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 8u] = v37[8]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 9u] = v37[9]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 10u] = v37[10]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 11u] = v37[11]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 12u] = v37[12]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 13u] = v37[13]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 14u] = v37[14]; out[(v0 + (tid / 4u) * 1u + 0u) * u32(ldo) + v36 + (tid % 4u) * 16u + 15u] = v37[15];
 }
+
+// Infinities go through a function: WGSL allows no constant that isn't finite.
+fn plgpu_float(bits: u32) -> f32 { return bitcast<f32>(bits); }
