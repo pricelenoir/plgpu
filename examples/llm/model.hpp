@@ -48,6 +48,16 @@ struct Qwen3 {
     static constexpr std::array kEnd{151645, 151643};                  // <|im_end|>, <|endoftext|>
 };
 
+// Qwen/Qwen3-4B: the same model, larger.
+struct Qwen3_4B : Qwen3 {
+    static constexpr const char* kName = "Qwen3-4B";
+    static constexpr int kModel = 2560;
+    static constexpr int kHeads = 32;
+    static constexpr int kInter = 9728;
+    static constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;
+    static constexpr int kLayers = 36;
+};
+
 // Qwen/Qwen3-8B: the same model, larger, with an lm_head of its own.
 struct Qwen3_8B : Qwen3 {
     static constexpr const char* kName = "Qwen3-8B";
@@ -103,9 +113,10 @@ std::expected<int, std::string> with_model(const std::string& dir, Run&& run) {
         return table && table->shape == std::vector<std::size_t>{std::size_t(S::kVocab), std::size_t(S::kModel)};
     };
     if (is.template operator()<Qwen3>()) return run.template operator()<Qwen3>();
+    if (is.template operator()<Qwen3_4B>()) return run.template operator()<Qwen3_4B>();
     if (is.template operator()<Qwen3_8B>()) return run.template operator()<Qwen3_8B>();
     if (is.template operator()<Llama32>()) return run.template operator()<Llama32>();
-    return std::unexpected(dir + ": not a model this example knows (Qwen3-0.6B, Qwen3-8B or Llama 3.2 1B)");
+    return std::unexpected(dir + ": not a model this example knows (Qwen3-0.6B, 4B or 8B, or Llama 3.2 1B)");
 }
 
 // One layer's weights as stored in the checkpoint (row-major [out, in] matrices, as float).

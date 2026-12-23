@@ -1,4 +1,4 @@
-// Generate text with Qwen3-0.6B, Qwen3-8B or Llama 3.2 1B on plgpu's kernels.
+// Generate text with Qwen3 (0.6B, 4B or 8B) or Llama 3.2 1B on plgpu's kernels.
 //
 //   llm <model dir> ["prompt"] [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
 //       [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] [--no-prefill] [--warmup]
