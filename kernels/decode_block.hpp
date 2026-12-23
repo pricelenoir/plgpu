@@ -105,7 +105,7 @@ struct DecodeBuffers {
 
 template <Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
 auto make_decode_buffers(const Device& dev, int max_len = kDecodeMaxLen) {
-    max_len = (max_len + kScoreKeys<KV> - 1) / kScoreKeys<KV> * kScoreKeys<KV>;  // whole key blocks
+    max_len = (max_len + kValueTile - 1) / kValueTile * kValueTile;  // whole tiles, and so whole key blocks
     auto f = [&](std::size_t n) { return dev.template buffer<float>(n); };
     auto cache = [&](std::size_t n) { return dev.template buffer<precision_t<KV>>(n); };
     auto w = [&](std::size_t out, std::size_t in) { return make_decode_weights<F>(dev, out, in); };
@@ -192,8 +192,6 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .kv_dim = kK,
                          .max_len = b.max_len},
                         std::size_t(kK)));
-    const std::size_t key_blocks =
-        std::size_t(pos / kScoreKeys<Kernels::kv_cache> + 1);  // blocks covering positions 0..pos
     step(batch.dispatch(k.scores,
                         {.scores = b.scores,
                          .block_max = b.block_max,
@@ -205,7 +203,7 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .max_len = b.max_len,
                          .pairs_per_kv = kPairs / kKv,
                          .scale = 1.0f / std::sqrt(float(kHd))},
-                        Groups{key_blocks, std::size_t(kPairs), 1}));
+                        Groups{std::size_t(score_blocks<Kernels::kv_cache>(pos)), std::size_t(kPairs), 1}));
     step(batch.dispatch(k.values,
                         {.out = b.attn,
                          .scores = b.scores,

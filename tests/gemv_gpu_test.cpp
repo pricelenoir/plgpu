@@ -98,7 +98,7 @@ bool check_decode(const mr::Device& dev) {
         ok &= pass;
         std::println("{} {:<20} {:>4}x{:<5} scaled err {:.3e}", pass ? "ok  " : "FAIL", what, n, kk, err);
     };
-    for (auto [n, kk] : {std::pair{64, 4096}, std::pair{33, 1000}, std::pair{1, 32}, std::pair{6, 2052}}) {
+    for (auto [n, kk] : {std::pair{64, 4096}, std::pair{33, 768}, std::pair{1, 256}, std::pair{6, 2304}}) {
         Weights<F> wts = make_weights<F>(dev, n, kk, unsigned(n * 13 + kk));
         auto x = dev.buffer<float>(kk);
         auto res = dev.buffer<float>(n);
@@ -144,6 +144,10 @@ bool check_decode(const mr::Device& dev) {
 int main() {
     const auto dev = unwrap(mr::Device::create(), "Metal device");
     bool ok = true;
+    const auto decode_with = [](int k) {
+        return plgpu::check_requirements<plgpu_kernels::gemv_decode<Format::q4>>({.n = 4, .k = k});
+    };
+    ok &= report(decode_with(512).empty() && !decode_with(520).empty(), "gemv_decode takes whole steps of 256 only");
     template for (constexpr auto e : kFormats) {
         ok &= check_format<([:e:])>(dev);  // a splice as a template argument needs parentheses
         ok &= check_decode<([:e:])>(dev);

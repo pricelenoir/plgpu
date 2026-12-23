@@ -181,35 +181,22 @@ template <Format F>
 inline constexpr int kDecodeRows = F == Format::q4 ? 4 : 2;
 
 // The core: R rows' dot products of W with x, returned as a tuple. Rows past n are clamped to n - 1 for loading, so a
-// partial last program stays in bounds; the caller masks its stores (store_rows). The loop structure is gemv_rows':
-// whole tiles first, unmasked, then at most one masked tile for a ragged k.
+// partial last program stays in bounds; the caller masks its stores (store_rows). k must be whole steps: a second,
+// masked loop for a ragged end (gemv_rows has one) would slow every program down, even one that never runs it.
 template <Format F, int R, class Args>
 constexpr auto gemv_multi_rows(plgpu::program<32, 8>& t, const Args& p) {
     constexpr int kB = kGemvDecodeBlock;
+    t.require(p.k % kB == 0, "k % 256 == 0 (gemv takes any k)");
     auto row0 = t.program_id() * R;
-    // One tile step: carry I is row I's sum so far.
-    auto step = [&](const plgpu::value& off, bool masked, const auto& accs) {
-        auto col = off + t.template arange<kB>();
-        auto in_row = col < p.k;
-        const plgpu::value* ok = masked ? &in_row : nullptr;
-        auto x = load_where(t, p.x, col, ok, 0.0f);
-        return [&]<std::size_t... I>(std::index_sequence<I...>) {
-            auto next = [&]<std::size_t J>(std::integral_constant<std::size_t, J>) {
-                auto base = plgpu::min(row0 + int(J), p.n - 1) * p.k;
-                return std::get<J>(accs) + plgpu::sum(dequant<F>(t, p, base + col, ok) * x);
-            };
-            return std::tuple{next(std::integral_constant<std::size_t, I>{})...};
-        }(std::make_index_sequence<R>{});
-    };
-    // Every carry starts at zero; the comma expression just repeats it once per index.
-    auto init = []<std::size_t... I>(std::index_sequence<I...>) {
-        return std::tuple{((void)I, 0.0f)...};
+    return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        // Carry I is row I's sum so far. The comma expression just repeats the zero once per index.
+        return t.for_range(0, p.k, kB, std::tuple{((void)I, 0.0f)...}, [&](auto off, auto... sums) {
+            auto col = off + t.template arange<kB>();
+            auto x = t.load(p.x, col);
+            return std::tuple{
+                sums + plgpu::sum(dequant<F>(t, p, plgpu::min(row0 + int(I), p.n - 1) * p.k + col, nullptr) * x)...};
+        });
     }(std::make_index_sequence<R>{});
-    auto whole = p.k / kB * kB;
-    auto accs =
-        t.for_range(0, whole, kB, init, [&](auto off, auto... acc) { return step(off, false, std::tuple{acc...}); });
-    return t.for_range(whole, p.k, kB, accs,
-                       [&](auto off, auto... acc) { return step(off, true, std::tuple{acc...}); });
 }
 
 // y[row0 + r] = value(r, row r's dot product), for r < R and row0 + r < n. value(r, dot) is the epilogue.
