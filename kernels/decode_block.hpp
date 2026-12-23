@@ -43,6 +43,7 @@ namespace plgpu_kernels {
 template <template <auto> class KernelT, Format F, class S = BlockShape, Precision KV = Precision::f32>
 struct DecodeKernels {
     using shape = S;
+    static constexpr Precision kv_cache = KV;
     KernelT<rms_norm> norm;
     KernelT<gemv_decode<F>> gemv;
     KernelT<decode_append<S::kHeadDim, KV>> append;
@@ -104,6 +105,7 @@ struct DecodeBuffers {
 
 template <Format F, class S = BlockShape, Precision KV = Precision::f32, class Device>
 auto make_decode_buffers(const Device& dev, int max_len = kDecodeMaxLen) {
+    max_len = (max_len + kScoreKeys<KV> - 1) / kScoreKeys<KV> * kScoreKeys<KV>;  // whole key blocks
     auto f = [&](std::size_t n) { return dev.template buffer<float>(n); };
     auto cache = [&](std::size_t n) { return dev.template buffer<precision_t<KV>>(n); };
     auto w = [&](std::size_t out, std::size_t in) { return make_decode_weights<F>(dev, out, in); };
@@ -117,7 +119,7 @@ auto make_decode_buffers(const Device& dev, int max_len = kDecodeMaxLen) {
         cache(positions * kKv),
         cache(positions * kKv),
         f(S::kHeads * positions),
-        f(S::kHeads * (positions / kScoreKeys)),
+        f(S::kHeads * (positions / kScoreKeys<KV>)),
         f(S::kHeads * S::kHeadDim),
         f(S::kModel),
         f(S::kInter),
@@ -190,7 +192,8 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                          .kv_dim = kK,
                          .max_len = b.max_len},
                         std::size_t(kK)));
-    const std::size_t key_blocks = std::size_t(pos / kScoreKeys + 1);  // blocks covering positions 0..pos
+    const std::size_t key_blocks =
+        std::size_t(pos / kScoreKeys<Kernels::kv_cache> + 1);  // blocks covering positions 0..pos
     step(batch.dispatch(k.scores,
                         {.scores = b.scores,
                          .block_max = b.block_max,
@@ -214,8 +217,7 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
                         Groups{std::size_t(kHd / kValueDims), std::size_t(kPairs), 1}));
     residual(b.w_o, b.attn, x, b.h, kD, kQ);
     norm(b.h, b.post_norm);
-    step(batch.dispatch(k.swiglu_gemv, gemv_args(b.w_gu, b.act, 2 * S::kInter),
-                        decode_programs<F>(2 * S::kInter)));
+    step(batch.dispatch(k.swiglu_gemv, gemv_args(b.w_gu, b.act, 2 * S::kInter), decode_programs<F>(2 * S::kInter)));
     residual(b.w_down, b.act, b.h, y, kD, S::kInter);
     return r;
 }

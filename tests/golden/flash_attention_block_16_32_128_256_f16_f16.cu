@@ -66,40 +66,42 @@ flash_attention_block_16_32_128_256_f16_f16(__half* out,
                                             const i32 ldo,
                                             const i32 v_col0,
                                             const i32 group,
+                                            const i32 pos0,
                                             const f32 scale) {
   const uint3 program = make_uint3(blockIdx.x, blockIdx.y, blockIdx.z);
   const u32 tid = u32(threadIdx.x);
   __shared__ f32 plgpu_scratch[256];
-  __shared__ __align__(16) __half v3[2048];  // a staged 16x128 block (in strips 8 wide)
-  __shared__ __align__(16) __half v13[4096];  // a staged 128x32 block (its transpose in strips 8 wide)
-  __shared__ __align__(16) __half v14[4096];  // a staged 32x128 block (in strips 8 wide)
-  __shared__ f32 v16[512];  // a dot's result, row-major
-  __shared__ __align__(16) __half v35[512];  // a rows tile, staged for dot
-  __shared__ f32 v36[2048];  // a dot's result, row-major
+  __shared__ __align__(16) __half v4[2048];  // a staged 16x128 block (in strips 8 wide)
+  __shared__ __align__(16) __half v14[4096];  // a staged 128x32 block (its transpose in strips 8 wide)
+  __shared__ __align__(16) __half v15[4096];  // a staged 32x128 block (in strips 8 wide)
+  __shared__ f32 v17[512];  // a dot's result, row-major
+  __shared__ __align__(16) __half v36[512];  // a rows tile, staged for dot
+  __shared__ f32 v37[2048];  // a dot's result, row-major
   const u32 v0 = program.x * u32(16);
-  const u32 v1 = program.y / u32(group);
-  const u32 v2 = program.y * u32(128);
+  const u32 v1 = u32(pos0) + v0;
+  const u32 v2 = program.y / u32(group);
+  const u32 v3 = program.y * u32(128);
   for (u32 si = tid; si < 256u; si += 256u) {
-    plgpu_copy8(&v3[(si % 16u * 16u + si / 16u) * 8u], &q[(v0 + si / 16u) * u32(ldq) + v2 + si % 16u * 8u], true);
+    plgpu_copy8(&v4[(si % 16u * 16u + si / 16u) * 8u], &q[(v0 + si / 16u) * u32(ldq) + v3 + si % 16u * 8u], true);
   }
-  const u32 v4 = v1 * u32(128);
-  const u32 v5 = v1 * u32(128);
-  const u32 v6 = u32(v_col0) + v5;
-  f32 v7[8];
-  v7[0] = 0.0f; v7[1] = 0.0f; v7[2] = 0.0f; v7[3] = 0.0f; v7[4] = 0.0f; v7[5] = 0.0f; v7[6] = 0.0f; v7[7] = 0.0f;
-  const u32 v8 = v0 + u32(16);
-  f32 v9 = as_float(0xff800000u);
-  f32 v10 = 0.0f;
-  f32 v11[8];
-  v11[0] = v7[0]; v11[1] = v7[1]; v11[2] = v7[2]; v11[3] = v7[3]; v11[4] = v7[4]; v11[5] = v7[5]; v11[6] = v7[6]; v11[7] = v7[7];
-  for (u32 v12 = u32(0); v12 < v8; v12 += 32u) {
+  const u32 v5 = v2 * u32(128);
+  const u32 v6 = v2 * u32(128);
+  const u32 v7 = u32(v_col0) + v6;
+  f32 v8[8];
+  v8[0] = 0.0f; v8[1] = 0.0f; v8[2] = 0.0f; v8[3] = 0.0f; v8[4] = 0.0f; v8[5] = 0.0f; v8[6] = 0.0f; v8[7] = 0.0f;
+  const u32 v9 = v1 + u32(16);
+  f32 v10 = as_float(0xff800000u);
+  f32 v11 = 0.0f;
+  f32 v12[8];
+  v12[0] = v8[0]; v12[1] = v8[1]; v12[2] = v8[2]; v12[3] = v8[3]; v12[4] = v8[4]; v12[5] = v8[5]; v12[6] = v8[6]; v12[7] = v8[7];
+  for (u32 v13 = u32(0); v13 < v9; v13 += 32u) {
     __syncthreads();
     for (u32 si = tid; si < 512u; si += 256u) {
-      plgpu_copy8(&v13[(si % 16u * 32u + si / 16u) * 8u], &k[(v12 + si / 16u) * u32(ldk) + v4 + si % 16u * 8u], true);
-      plgpu_copy8(&v14[(si % 16u * 32u + si / 16u) * 8u], &v[(v12 + si / 16u) * u32(ldv) + v6 + si % 16u * 8u], true);
+      plgpu_copy8(&v14[(si % 16u * 32u + si / 16u) * 8u], &k[(v13 + si / 16u) * u32(ldk) + v5 + si % 16u * 8u], true);
+      plgpu_copy8(&v15[(si % 16u * 32u + si / 16u) * 8u], &v[(v13 + si / 16u) * u32(ldv) + v7 + si % 16u * 8u], true);
     }
-    f32 v15[2];
-    v15[0] = 0.0f; v15[1] = 0.0f;
+    f32 v16[2];
+    v16[0] = 0.0f; v16[1] = 0.0f;
     __syncthreads();
     for (u32 plgpu_f = tid / 32u; plgpu_f < 4u; plgpu_f += 8u) {
       const u32 plgpu_r = plgpu_f / 4u * 16u + tid % 32u / 4u, plgpu_c = plgpu_f % 4u * 8u;
@@ -107,40 +109,40 @@ flash_attention_block_16_32_128_256_f16_f16(__half* out,
       #pragma unroll
       for (u32 kk = 0u; kk < 128u; kk += 8u) {
         const u32 plgpu_k = tid % 4u * 2u;
-        plgpu_mma(plgpu_x, *(const u32*)&v3[kk * 16u + plgpu_r * 8u + plgpu_k], *(const u32*)&v3[kk * 16u + (plgpu_r + 8u) * 8u + plgpu_k], *(const u32*)&v13[kk * 32u + (plgpu_c + tid % 32u / 4u) * 8u + plgpu_k]);
+        plgpu_mma(plgpu_x, *(const u32*)&v4[kk * 16u + plgpu_r * 8u + plgpu_k], *(const u32*)&v4[kk * 16u + (plgpu_r + 8u) * 8u + plgpu_k], *(const u32*)&v14[kk * 32u + (plgpu_c + tid % 32u / 4u) * 8u + plgpu_k]);
       }
-      v16[plgpu_r * 32u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[0];
-      v16[plgpu_r * 32u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[1];
-      v16[(plgpu_r + 8u) * 32u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[2];
-      v16[(plgpu_r + 8u) * 32u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[3];
+      v17[plgpu_r * 32u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[0];
+      v17[plgpu_r * 32u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[1];
+      v17[(plgpu_r + 8u) * 32u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[2];
+      v17[(plgpu_r + 8u) * 32u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[3];
     }
     __syncthreads();
-    f32 v17[2];
-    v17[0] = v15[0] + v16[((tid / 16u) * 32u + (tid % 16u) * 2u + 1u * 0u)]; v17[1] = v15[1] + v16[((tid / 16u) * 32u + (tid % 16u) * 2u + 1u * 1u)];
-    u32 v18[2]; v18[0] = v12 + ((tid % 16u) * 2u + 1u * 0u); v18[1] = v12 + ((tid % 16u) * 2u + 1u * 1u);
-    u32 v19[2]; v19[0] = v0 + (tid / 16u); v19[1] = v0 + (tid / 16u);
-    bool v20[2]; v20[0] = v18[0] <= v19[0]; v20[1] = v18[1] <= v19[1];
-    f32 v21[2]; v21[0] = v17[0] * scale; v21[1] = v17[1] * scale;
-    f32 v22[2]; v22[0] = (v20[0] ? v21[0] : as_float(0xff800000u)); v22[1] = (v20[1] ? v21[1] : as_float(0xff800000u));
-    f32 v23 = as_float(0xff800000u);
-    v23 = max(v23, v22[0]); v23 = max(v23, v22[1]);
-    v23 = plgpu_row_max(v23, tid, plgpu_scratch);
-    const f32 v24 = max(v9, v23);
-    f32 v25[2]; v25[0] = v22[0] - v24; v25[1] = v22[1] - v24;
-    f32 v26[2]; v26[0] = expf(v25[0]); v26[1] = expf(v25[1]);
-    const f32 v27 = v9 - v24;
-    const f32 v28 = expf(v27);
-    const f32 v29 = v10 * v28;
-    f32 v30 = 0.0f;
-    v30 += v26[0]; v30 += v26[1];
-    v30 = plgpu_row_sum(v30, tid, plgpu_scratch);
-    const f32 v31 = v29 + v30;
-    f32 v32[8]; v32[0] = v11[0] * v28; v32[1] = v11[1] * v28; v32[2] = v11[2] * v28; v32[3] = v11[3] * v28; v32[4] = v11[4] * v28; v32[5] = v11[5] * v28; v32[6] = v11[6] * v28; v32[7] = v11[7] * v28;
-    f32 v33[2]; v33[0] = __half2float(__float2half_rn(v26[0])); v33[1] = __half2float(__float2half_rn(v26[1]));
-    f32 v34[8];
-    v34[0] = 0.0f; v34[1] = 0.0f; v34[2] = 0.0f; v34[3] = 0.0f; v34[4] = 0.0f; v34[5] = 0.0f; v34[6] = 0.0f; v34[7] = 0.0f;
+    f32 v18[2];
+    v18[0] = v16[0] + v17[((tid / 16u) * 32u + (tid % 16u) * 2u + 1u * 0u)]; v18[1] = v16[1] + v17[((tid / 16u) * 32u + (tid % 16u) * 2u + 1u * 1u)];
+    u32 v19[2]; v19[0] = v13 + ((tid % 16u) * 2u + 1u * 0u); v19[1] = v13 + ((tid % 16u) * 2u + 1u * 1u);
+    u32 v20[2]; v20[0] = v1 + (tid / 16u); v20[1] = v1 + (tid / 16u);
+    bool v21[2]; v21[0] = v19[0] <= v20[0]; v21[1] = v19[1] <= v20[1];
+    f32 v22[2]; v22[0] = v18[0] * scale; v22[1] = v18[1] * scale;
+    f32 v23[2]; v23[0] = (v21[0] ? v22[0] : as_float(0xff800000u)); v23[1] = (v21[1] ? v22[1] : as_float(0xff800000u));
+    f32 v24 = as_float(0xff800000u);
+    v24 = max(v24, v23[0]); v24 = max(v24, v23[1]);
+    v24 = plgpu_row_max(v24, tid, plgpu_scratch);
+    const f32 v25 = max(v10, v24);
+    f32 v26[2]; v26[0] = v23[0] - v25; v26[1] = v23[1] - v25;
+    f32 v27[2]; v27[0] = expf(v26[0]); v27[1] = expf(v26[1]);
+    const f32 v28 = v10 - v25;
+    const f32 v29 = expf(v28);
+    const f32 v30 = v11 * v29;
+    f32 v31 = 0.0f;
+    v31 += v27[0]; v31 += v27[1];
+    v31 = plgpu_row_sum(v31, tid, plgpu_scratch);
+    const f32 v32 = v30 + v31;
+    f32 v33[8]; v33[0] = v12[0] * v29; v33[1] = v12[1] * v29; v33[2] = v12[2] * v29; v33[3] = v12[3] * v29; v33[4] = v12[4] * v29; v33[5] = v12[5] * v29; v33[6] = v12[6] * v29; v33[7] = v12[7] * v29;
+    f32 v34[2]; v34[0] = __half2float(__float2half_rn(v27[0])); v34[1] = __half2float(__float2half_rn(v27[1]));
+    f32 v35[8];
+    v35[0] = 0.0f; v35[1] = 0.0f; v35[2] = 0.0f; v35[3] = 0.0f; v35[4] = 0.0f; v35[5] = 0.0f; v35[6] = 0.0f; v35[7] = 0.0f;
     __syncthreads();
-    v35[(((tid % 16u) * 2u + 1u * 0u) / 8u * 16u + tid / 16u) * 8u + ((tid % 16u) * 2u + 1u * 0u) % 8u] = __float2half_rn(v33[0]); v35[(((tid % 16u) * 2u + 1u * 1u) / 8u * 16u + tid / 16u) * 8u + ((tid % 16u) * 2u + 1u * 1u) % 8u] = __float2half_rn(v33[1]);
+    v36[(((tid % 16u) * 2u + 1u * 0u) / 8u * 16u + tid / 16u) * 8u + ((tid % 16u) * 2u + 1u * 0u) % 8u] = __float2half_rn(v34[0]); v36[(((tid % 16u) * 2u + 1u * 1u) / 8u * 16u + tid / 16u) * 8u + ((tid % 16u) * 2u + 1u * 1u) % 8u] = __float2half_rn(v34[1]);
     __syncthreads();
     for (u32 plgpu_f = tid / 32u; plgpu_f < 16u; plgpu_f += 8u) {
       const u32 plgpu_r = plgpu_f / 16u * 16u + tid % 32u / 4u, plgpu_c = plgpu_f % 16u * 8u;
@@ -148,23 +150,23 @@ flash_attention_block_16_32_128_256_f16_f16(__half* out,
       #pragma unroll
       for (u32 kk = 0u; kk < 32u; kk += 8u) {
         const u32 plgpu_k = tid % 4u * 2u;
-        plgpu_mma(plgpu_x, *(const u32*)&v35[kk * 16u + plgpu_r * 8u + plgpu_k], *(const u32*)&v35[kk * 16u + (plgpu_r + 8u) * 8u + plgpu_k], plgpu_pair(v14[plgpu_c * 32u + (kk + plgpu_k) * 8u + tid % 32u / 4u], v14[plgpu_c * 32u + (kk + plgpu_k + 1u) * 8u + tid % 32u / 4u]));
+        plgpu_mma(plgpu_x, *(const u32*)&v36[kk * 16u + plgpu_r * 8u + plgpu_k], *(const u32*)&v36[kk * 16u + (plgpu_r + 8u) * 8u + plgpu_k], plgpu_pair(v15[plgpu_c * 32u + (kk + plgpu_k) * 8u + tid % 32u / 4u], v15[plgpu_c * 32u + (kk + plgpu_k + 1u) * 8u + tid % 32u / 4u]));
       }
-      v36[plgpu_r * 128u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[0];
-      v36[plgpu_r * 128u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[1];
-      v36[(plgpu_r + 8u) * 128u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[2];
-      v36[(plgpu_r + 8u) * 128u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[3];
+      v37[plgpu_r * 128u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[0];
+      v37[plgpu_r * 128u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[1];
+      v37[(plgpu_r + 8u) * 128u + plgpu_c + tid % 4u * 2u + 0u] = plgpu_x[2];
+      v37[(plgpu_r + 8u) * 128u + plgpu_c + tid % 4u * 2u + 1u] = plgpu_x[3];
     }
     __syncthreads();
-    f32 v37[8];
-    v37[0] = v34[0] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 0u)]; v37[1] = v34[1] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 1u)]; v37[2] = v34[2] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 2u)]; v37[3] = v34[3] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 3u)]; v37[4] = v34[4] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 4u)]; v37[5] = v34[5] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 5u)]; v37[6] = v34[6] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 6u)]; v37[7] = v34[7] + v36[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 7u)];
-    f32 v38[8]; v38[0] = v32[0] + v37[0]; v38[1] = v32[1] + v37[1]; v38[2] = v32[2] + v37[2]; v38[3] = v32[3] + v37[3]; v38[4] = v32[4] + v37[4]; v38[5] = v32[5] + v37[5]; v38[6] = v32[6] + v37[6]; v38[7] = v32[7] + v37[7];
-    v9 = v24;
-    v10 = v31;
-    v11[0] = v38[0]; v11[1] = v38[1]; v11[2] = v38[2]; v11[3] = v38[3]; v11[4] = v38[4]; v11[5] = v38[5]; v11[6] = v38[6]; v11[7] = v38[7];
+    f32 v38[8];
+    v38[0] = v35[0] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 0u)]; v38[1] = v35[1] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 1u)]; v38[2] = v35[2] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 2u)]; v38[3] = v35[3] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 3u)]; v38[4] = v35[4] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 4u)]; v38[5] = v35[5] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 5u)]; v38[6] = v35[6] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 6u)]; v38[7] = v35[7] + v37[((tid / 16u) * 128u + (tid % 16u) * 8u + 1u * 7u)];
+    f32 v39[8]; v39[0] = v33[0] + v38[0]; v39[1] = v33[1] + v38[1]; v39[2] = v33[2] + v38[2]; v39[3] = v33[3] + v38[3]; v39[4] = v33[4] + v38[4]; v39[5] = v33[5] + v38[5]; v39[6] = v33[6] + v38[6]; v39[7] = v33[7] + v38[7];
+    v10 = v25;
+    v11 = v32;
+    v12[0] = v39[0]; v12[1] = v39[1]; v12[2] = v39[2]; v12[3] = v39[3]; v12[4] = v39[4]; v12[5] = v39[5]; v12[6] = v39[6]; v12[7] = v39[7];
   }
-  const u32 v39 = program.y * u32(128);
-  f32 v40[8]; v40[0] = v11[0] / v10; v40[1] = v11[1] / v10; v40[2] = v11[2] / v10; v40[3] = v11[3] / v10; v40[4] = v11[4] / v10; v40[5] = v11[5] / v10; v40[6] = v11[6] / v10; v40[7] = v11[7] / v10;
-  f32 v41[8]; v41[0] = __half2float(__float2half_rn(v40[0])); v41[1] = __half2float(__float2half_rn(v40[1])); v41[2] = __half2float(__float2half_rn(v40[2])); v41[3] = __half2float(__float2half_rn(v40[3])); v41[4] = __half2float(__float2half_rn(v40[4])); v41[5] = __half2float(__float2half_rn(v40[5])); v41[6] = __half2float(__float2half_rn(v40[6])); v41[7] = __half2float(__float2half_rn(v40[7]));
-  out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 0u] = __float2half_rn(v41[0]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 1u] = __float2half_rn(v41[1]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 2u] = __float2half_rn(v41[2]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 3u] = __float2half_rn(v41[3]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 4u] = __float2half_rn(v41[4]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 5u] = __float2half_rn(v41[5]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 6u] = __float2half_rn(v41[6]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v39 + (tid % 16u) * 8u + 7u] = __float2half_rn(v41[7]);
+  const u32 v40 = program.y * u32(128);
+  f32 v41[8]; v41[0] = v12[0] / v11; v41[1] = v12[1] / v11; v41[2] = v12[2] / v11; v41[3] = v12[3] / v11; v41[4] = v12[4] / v11; v41[5] = v12[5] / v11; v41[6] = v12[6] / v11; v41[7] = v12[7] / v11;
+  f32 v42[8]; v42[0] = __half2float(__float2half_rn(v41[0])); v42[1] = __half2float(__float2half_rn(v41[1])); v42[2] = __half2float(__float2half_rn(v41[2])); v42[3] = __half2float(__float2half_rn(v41[3])); v42[4] = __half2float(__float2half_rn(v41[4])); v42[5] = __half2float(__float2half_rn(v41[5])); v42[6] = __half2float(__float2half_rn(v41[6])); v42[7] = __half2float(__float2half_rn(v41[7]));
+  out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 0u] = __float2half_rn(v42[0]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 1u] = __float2half_rn(v42[1]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 2u] = __float2half_rn(v42[2]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 3u] = __float2half_rn(v42[3]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 4u] = __float2half_rn(v42[4]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 5u] = __float2half_rn(v42[5]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 6u] = __float2half_rn(v42[6]); out[(v0 + (tid / 16u) * 1u + 0u) * u32(ldo) + v40 + (tid % 16u) * 8u + 7u] = __float2half_rn(v42[7]);
 }

@@ -245,7 +245,9 @@ bool run_prefill(const char* name, const Device& dev) {
         }
         return ls;
     };
-    auto pb = k::make_prefill_buffers<S, C>(dev, kLong ? kLongPrompt : 128);
+    // The long prompt runs in three chunks; the others are one.
+    constexpr int kChunk = 512;
+    auto pb = k::make_prefill_buffers<S, C>(dev, kLong ? kLongPrompt : 128, kChunk);
     bool ok = true;
     for (int prompt : prompts) {
         auto by_step = make(), by_prefill = make();
@@ -253,20 +255,24 @@ bool run_prefill(const char* name, const Device& dev) {
         std::vector<float> x = random(std::size_t(prompt) * S::kModel, -1.0f, 1.0f, rng);
         // Padded rows repeat the last row, as embed_rows does.
         for (int r = prompt; r < rows; ++r) x.insert(x.end(), x.end() - S::kModel, x.end());
-        dev.upload(pb.x, x);
-        auto batch = dev.batch();
-        for (int l = 0; l < kLayers; ++l) {
-            const bool even = l % 2 == 0;
-            if (auto e = k::encode_prefill_layer<Fmt>(batch, *pk, by_prefill[std::size_t(l)], pb, rows,
-                                                      even ? pb.x : pb.y, even ? pb.y : pb.x);
-                !e) {
-                std::println("FAIL {} prefill encode: {}", name, e.error());
+        const int last_chunk = (rows - 1) / kChunk * kChunk;
+        for (int start = 0; start < rows; start += kChunk) {
+            const int n = std::min(rows - start, kChunk);
+            dev.upload(pb.x, std::vector<float>(x.begin() + start * S::kModel, x.begin() + (start + n) * S::kModel));
+            auto batch = dev.batch();
+            for (int l = 0; l < kLayers; ++l) {
+                const bool even = l % 2 == 0;
+                if (auto e = k::encode_prefill_layer<Fmt>(batch, *pk, by_prefill[std::size_t(l)], pb, n,
+                                                          even ? pb.x : pb.y, even ? pb.y : pb.x, start);
+                    !e) {
+                    std::println("FAIL {} prefill encode: {}", name, e.error());
+                    return false;
+                }
+            }
+            if (auto e = batch.run(); !e) {
+                std::println("FAIL {} prefill run: {}", name, e.error());
                 return false;
             }
-        }
-        if (auto e = batch.run(); !e) {
-            std::println("FAIL {} prefill run: {}", name, e.error());
-            return false;
         }
         std::vector<float> last;
         for (int pos = 0; pos < prompt; ++pos) {
@@ -283,11 +289,12 @@ bool run_prefill(const char* name, const Device& dev) {
             }
         }
         const std::vector<float> final_rows = dev.download(kLayers % 2 == 0 ? pb.x : pb.y);
-        const std::vector<float> got(final_rows.begin() + (prompt - 1) * S::kModel,
-                                     final_rows.begin() + prompt * S::kModel);
+        const std::vector<float> got(final_rows.begin() + (prompt - 1 - last_chunk) * S::kModel,
+                                     final_rows.begin() + (prompt - last_chunk) * S::kModel);
         const std::vector<float> want = dev.download(by_step.back().y);
         double worst = plgpu_test::max_scaled_error(got, Vec(want.begin(), want.end()));
         // Both caches, positions < prompt: element (dim c, position j) at c * max_len + j.
+        const auto max_len = std::size_t(by_step[0].max_len);
         for (int l = 0; l < kLayers; ++l) {
             for (int which = 0; which < 2; ++which) {
                 const auto& cp = which == 0 ? by_prefill[std::size_t(l)].k_cache : by_prefill[std::size_t(l)].v_cache;
@@ -297,8 +304,8 @@ bool run_prefill(const char* name, const Device& dev) {
                 Vec gc;
                 for (int d = 0; d < S::kKvHeads * S::kHeadDim; ++d) {
                     for (int j = 0; j < prompt; ++j) {
-                        ga.push_back(a[std::size_t(d) * kMaxLen + std::size_t(j)]);
-                        gc.push_back(c[std::size_t(d) * kMaxLen + std::size_t(j)]);
+                        ga.push_back(a[std::size_t(d) * max_len + std::size_t(j)]);
+                        gc.push_back(c[std::size_t(d) * max_len + std::size_t(j)]);
                     }
                 }
                 worst = plgpu_test::worse(worst, plgpu_test::max_scaled_error(ga, gc));

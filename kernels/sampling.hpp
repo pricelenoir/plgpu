@@ -39,14 +39,15 @@ constexpr void embed(plgpu::program<128, 8>& t, const EmbedArgs<F>& p) {
     });
 }
 
-// The prefill's embedding: x[r] = table row tokens[min(r, count - 1)], one program per row r. Rows past the prompt
-// (padding up to a GEMM block) repeat its last token, so every row of the prefill stays finite.
+// The prefill's embedding: x[r] = table row tokens[min(first + r, count - 1)], one program per row r. Rows past the
+// prompt (padding up to a GEMM block) repeat its last token, so every row of the prefill stays finite.
 template <Format F>
 struct EmbedRowsArgs {
     plgpu::out<float> x;  // [rows, d]
     plgpu::in<storage_t<F>> w;
     plgpu::in<scale_t> scales;  // q8/q4 only
     plgpu::in<int> tokens;
+    plgpu::uniform<int> first;  // the token of row 0
     plgpu::uniform<int> count;  // prompt tokens
     plgpu::uniform<int> d;
 };
@@ -54,7 +55,7 @@ struct EmbedRowsArgs {
 template <Format F>
 constexpr void embed_rows(plgpu::program<128, 8>& t, const EmbedRowsArgs<F>& p) {
     auto r = t.program_id();
-    auto row = t.load(p.tokens, plgpu::min(r, p.count - 1)) * p.d;
+    auto row = t.load(p.tokens, plgpu::min(p.first + r, p.count - 1)) * p.d;
     t.for_range(0, p.d, kEmbedBlock, [&](auto off) {
         auto col = off + t.arange<kEmbedBlock>();
         auto ok = col < p.d;

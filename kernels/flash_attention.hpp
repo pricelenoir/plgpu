@@ -39,13 +39,14 @@ struct FlashArgsT {
     plgpu::uniform<int> ldo;
     plgpu::uniform<int> v_col0;
     plgpu::uniform<int> group;  // query heads per kv head (GQA)
+    plgpu::uniform<int> pos0;   // the position of q's row 0; k and v start at position 0
     plgpu::uniform<float> scale;
 };
 using FlashArgs = FlashArgsT<>;
 
 template <Precision P = Precision::f32>
 FlashArgsT<P> flash_args(const AttentionShape& s, plgpu::out<precision_t<P>> out, plgpu::in<precision_t<P>> q,
-                         plgpu::in<precision_t<P>> k, plgpu::in<precision_t<P>> v) {
+                         plgpu::in<precision_t<P>> k, plgpu::in<precision_t<P>> v, int pos0 = 0) {
     return {.out = out,
             .q = q,
             .k = k,
@@ -56,6 +57,7 @@ FlashArgsT<P> flash_args(const AttentionShape& s, plgpu::out<precision_t<P>> out
             .ldo = s.ldq(),
             .v_col0 = s.v_col0,
             .group = s.group(),
+            .pos0 = pos0,
             .scale = s.scale()};
 }
 
@@ -69,10 +71,11 @@ constexpr void flash_attention_block(plgpu::program<T>& t, const FlashArgsT<P>& 
     t.require(p.ldk % 8 == 0, "ldk is a multiple of 8");
     t.require(p.ldv % 8 == 0, "ldv is a multiple of 8");
     t.require(p.v_col0 % 8 == 0, "v_col0 is a multiple of 8");
-    auto q0 = t.program_id(0) * BQ;
+    auto row0 = t.program_id(0) * BQ;
+    auto q0 = p.pos0 + row0;
     auto head = t.program_id(1);
     auto g = head / p.group;
-    auto q = t.template load_block<BQ, HD>(p.q, q0, head * HD, p.ldq);
+    auto q = t.template load_block<BQ, HD>(p.q, row0, head * HD, p.ldq);
     auto k_col = g * HD, v_col = p.v_col0 + g * HD;  // outside the loop, so the K and V staging copies fuse
     auto init =
         std::tuple{t.template full<BQ, 1>(kNegInf), t.template full<BQ, 1>(0.0f), t.template zeros<float, BQ, HD>()};
@@ -89,7 +92,7 @@ constexpr void flash_attention_block(plgpu::program<T>& t, const FlashArgsT<P>& 
         return std::tuple{m_new, l * alpha + plgpu::row_sum(pr),
                           o * alpha + plgpu::dot(to_precision<Prob>(pr), v, t.template zeros<float, BQ, HD>())};
     });
-    t.store_block(p.out, q0, head * HD, p.ldo, to_precision<P>(o / l));
+    t.store_block(p.out, row0, head * HD, p.ldo, to_precision<P>(o / l));
 }
 
 // The default, the fastest on Metal: 64 queries x 32 keys per step, head size 64, 256 threads (8 simdgroups, 8 query

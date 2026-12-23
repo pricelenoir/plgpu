@@ -15,108 +15,110 @@ kernel void flash_attention(device float* out [[buffer(0)]],
                             constant int& ldo [[buffer(7)]],
                             constant int& v_col0 [[buffer(8)]],
                             constant int& group [[buffer(9)]],
-                            constant float& scale [[buffer(10)]],
+                            constant int& pos0 [[buffer(10)]],
+                            constant float& scale [[buffer(11)]],
                             uint3 program [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float v3[4096];  // a staged 64x64 block (row-major)
-  threadgroup float v12[2048];  // a staged 64x32 block (row-major)
-  threadgroup float v13[2048];  // a staged 32x64 block (row-major)
+  threadgroup float v4[4096];  // a staged 64x64 block (row-major)
+  threadgroup float v13[2048];  // a staged 64x32 block (row-major)
+  threadgroup float v14[2048];  // a staged 32x64 block (row-major)
   const uint v0 = program.x * 64;
-  const uint v1 = program.y / group;
-  const uint v2 = program.y * 64;
+  const uint v1 = pos0 + v0;
+  const uint v2 = program.y / group;
+  const uint v3 = program.y * 64;
   { const uint sq = tid;  // one 4-element chunk per thread per block
-    *reinterpret_cast<threadgroup float4*>(&v3[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v2 + sq * 4 % 64]);
+    *reinterpret_cast<threadgroup float4*>(&v4[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v3 + sq * 4 % 64]);
   }
   { const uint sq = tid + 256;
-    *reinterpret_cast<threadgroup float4*>(&v3[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v2 + sq * 4 % 64]);
+    *reinterpret_cast<threadgroup float4*>(&v4[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v3 + sq * 4 % 64]);
   }
   { const uint sq = tid + 512;
-    *reinterpret_cast<threadgroup float4*>(&v3[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v2 + sq * 4 % 64]);
+    *reinterpret_cast<threadgroup float4*>(&v4[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v3 + sq * 4 % 64]);
   }
   { const uint sq = tid + 768;
-    *reinterpret_cast<threadgroup float4*>(&v3[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v2 + sq * 4 % 64]);
+    *reinterpret_cast<threadgroup float4*>(&v4[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&q[(v0 + sq * 4 / 64) * ldq + v3 + sq * 4 % 64]);
   }
-  const uint v4 = v1 * 64;
-  const uint v5 = v1 * 64;
-  const uint v6 = v_col0 + v5;
-  const uint v7 = v0 + 64;
-  float v8 = (-INFINITY);
-  float v9 = 0.0f;
-  float v10[16]; for (uint e = 0; e < 16; ++e) v10[e] = 0.0f;
-  for (uint v11 = 0; v11 < v7; v11 += 32) {
+  const uint v5 = v2 * 64;
+  const uint v6 = v2 * 64;
+  const uint v7 = v_col0 + v6;
+  const uint v8 = v1 + 64;
+  float v9 = (-INFINITY);
+  float v10 = 0.0f;
+  float v11[16]; for (uint e = 0; e < 16; ++e) v11[e] = 0.0f;
+  for (uint v12 = 0; v12 < v8; v12 += 32) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     { const uint sq = tid;  // one 4-element chunk per thread per block
-      *reinterpret_cast<threadgroup float4*>(&v12[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&k[(v11 + sq * 4 / 64) * ldk + v4 + sq * 4 % 64]);
-      *reinterpret_cast<threadgroup float4*>(&v13[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&v[(v11 + sq * 4 / 64) * ldv + v6 + sq * 4 % 64]);
+      *reinterpret_cast<threadgroup float4*>(&v13[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&k[(v12 + sq * 4 / 64) * ldk + v5 + sq * 4 % 64]);
+      *reinterpret_cast<threadgroup float4*>(&v14[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&v[(v12 + sq * 4 / 64) * ldv + v7 + sq * 4 % 64]);
     }
     { const uint sq = tid + 256;
-      *reinterpret_cast<threadgroup float4*>(&v12[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&k[(v11 + sq * 4 / 64) * ldk + v4 + sq * 4 % 64]);
-      *reinterpret_cast<threadgroup float4*>(&v13[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&v[(v11 + sq * 4 / 64) * ldv + v6 + sq * 4 % 64]);
+      *reinterpret_cast<threadgroup float4*>(&v13[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&k[(v12 + sq * 4 / 64) * ldk + v5 + sq * 4 % 64]);
+      *reinterpret_cast<threadgroup float4*>(&v14[sq * 4]) = *reinterpret_cast<device const packed_float4*>(&v[(v12 + sq * 4 / 64) * ldv + v7 + sq * 4 % 64]);
     }
-    simdgroup_float8x8 v14[1][4];
-    v14[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v14[0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v14[0][2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v14[0][3] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 v15[1][4];
-    v15[0][0] = v14[0][0]; v15[0][1] = v14[0][1]; v15[0][2] = v14[0][2]; v15[0][3] = v14[0][3];
+    v15[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v15[0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v15[0][2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v15[0][3] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 v16[1][4];
+    v16[0][0] = v15[0][0]; v16[0][1] = v15[0][1]; v16[0][2] = v15[0][2]; v16[0][3] = v15[0][3];
 #pragma clang loop unroll(full)
     for (uint kk = 0; kk < 64; kk += 8) {
       simdgroup_float8x8 a_frag[1], b_frag[4];
-      simdgroup_load(a_frag[0], v3 + (sg * 8 + 8 * 0) * 64 + kk, 64);
-      simdgroup_load(b_frag[0], v12 + (0 + 8 * 0) * 64 + kk, 64, ulong2(0), true); simdgroup_load(b_frag[1], v12 + (0 + 8 * 1) * 64 + kk, 64, ulong2(0), true); simdgroup_load(b_frag[2], v12 + (0 + 8 * 2) * 64 + kk, 64, ulong2(0), true); simdgroup_load(b_frag[3], v12 + (0 + 8 * 3) * 64 + kk, 64, ulong2(0), true);
-      simdgroup_multiply_accumulate(v15[0][0], a_frag[0], b_frag[0], v15[0][0]); simdgroup_multiply_accumulate(v15[0][1], a_frag[0], b_frag[1], v15[0][1]); simdgroup_multiply_accumulate(v15[0][2], a_frag[0], b_frag[2], v15[0][2]); simdgroup_multiply_accumulate(v15[0][3], a_frag[0], b_frag[3], v15[0][3]);
+      simdgroup_load(a_frag[0], v4 + (sg * 8 + 8 * 0) * 64 + kk, 64);
+      simdgroup_load(b_frag[0], v13 + (0 + 8 * 0) * 64 + kk, 64, ulong2(0), true); simdgroup_load(b_frag[1], v13 + (0 + 8 * 1) * 64 + kk, 64, ulong2(0), true); simdgroup_load(b_frag[2], v13 + (0 + 8 * 2) * 64 + kk, 64, ulong2(0), true); simdgroup_load(b_frag[3], v13 + (0 + 8 * 3) * 64 + kk, 64, ulong2(0), true);
+      simdgroup_multiply_accumulate(v16[0][0], a_frag[0], b_frag[0], v16[0][0]); simdgroup_multiply_accumulate(v16[0][1], a_frag[0], b_frag[1], v16[0][1]); simdgroup_multiply_accumulate(v16[0][2], a_frag[0], b_frag[2], v16[0][2]); simdgroup_multiply_accumulate(v16[0][3], a_frag[0], b_frag[3], v16[0][3]);
     }
-    float v16[8];  // this lane's elements of the dot result, from its fragment registers
-    v16[0] = v15[0][0].thread_elements()[0]; v16[1] = v15[0][0].thread_elements()[1]; v16[2] = v15[0][1].thread_elements()[0]; v16[3] = v15[0][1].thread_elements()[1]; v16[4] = v15[0][2].thread_elements()[0]; v16[5] = v15[0][2].thread_elements()[1]; v16[6] = v15[0][3].thread_elements()[0]; v16[7] = v15[0][3].thread_elements()[1];
-    uint v17[8]; for (uint e = 0; e < 8; ++e) v17[e] = v11 + ((e) / 2u * 8u + 2u * (lane % 2u) + 4u * ((lane / 8u) % 2u) + (e) % 2u);
-    uint v18[8]; for (uint e = 0; e < 8; ++e) v18[e] = v0 + (sg * 8u + (lane / 2u) % 4u + 4u * (lane / 16u));
-    bool v19[8]; for (uint e = 0; e < 8; ++e) v19[e] = v17[e] <= v18[e];
-    float v20[8]; for (uint e = 0; e < 8; ++e) v20[e] = v16[e] * scale;
-    float v21[8]; for (uint e = 0; e < 8; ++e) v21[e] = v19[e] ? v20[e] : (-INFINITY);
-    float v22 = -INFINITY;
-    for (uint e = 0; e < 8; ++e) v22 = max(v22, v21[e]);
-    v22 = max(v22, simd_shuffle_xor(v22, 1u));
-    v22 = max(v22, simd_shuffle_xor(v22, 8u));
-    const float v23 = max(v8, v22);
-    float v24[8]; for (uint e = 0; e < 8; ++e) v24[e] = v21[e] - v23;
-    float v25[8]; for (uint e = 0; e < 8; ++e) v25[e] = exp(v24[e]);
-    const float v26 = v8 - v23;
-    const float v27 = exp(v26);
-    const float v28 = v9 * v27;
-    float v29 = 0.0f;
-    for (uint e = 0; e < 8; ++e) v29 += v25[e];
-    v29 += simd_shuffle_xor(v29, 1u);
-    v29 += simd_shuffle_xor(v29, 8u);
-    const float v30 = v28 + v29;
-    float v31[16]; for (uint e = 0; e < 16; ++e) v31[e] = v10[e] * v27;
-    simdgroup_float8x8 v32[1][8];
-    v32[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][3] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][4] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][5] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][6] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v32[0][7] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float v17[8];  // this lane's elements of the dot result, from its fragment registers
+    v17[0] = v16[0][0].thread_elements()[0]; v17[1] = v16[0][0].thread_elements()[1]; v17[2] = v16[0][1].thread_elements()[0]; v17[3] = v16[0][1].thread_elements()[1]; v17[4] = v16[0][2].thread_elements()[0]; v17[5] = v16[0][2].thread_elements()[1]; v17[6] = v16[0][3].thread_elements()[0]; v17[7] = v16[0][3].thread_elements()[1];
+    uint v18[8]; for (uint e = 0; e < 8; ++e) v18[e] = v12 + ((e) / 2u * 8u + 2u * (lane % 2u) + 4u * ((lane / 8u) % 2u) + (e) % 2u);
+    uint v19[8]; for (uint e = 0; e < 8; ++e) v19[e] = v1 + (sg * 8u + (lane / 2u) % 4u + 4u * (lane / 16u));
+    bool v20[8]; for (uint e = 0; e < 8; ++e) v20[e] = v18[e] <= v19[e];
+    float v21[8]; for (uint e = 0; e < 8; ++e) v21[e] = v17[e] * scale;
+    float v22[8]; for (uint e = 0; e < 8; ++e) v22[e] = v20[e] ? v21[e] : (-INFINITY);
+    float v23 = -INFINITY;
+    for (uint e = 0; e < 8; ++e) v23 = max(v23, v22[e]);
+    v23 = max(v23, simd_shuffle_xor(v23, 1u));
+    v23 = max(v23, simd_shuffle_xor(v23, 8u));
+    const float v24 = max(v9, v23);
+    float v25[8]; for (uint e = 0; e < 8; ++e) v25[e] = v22[e] - v24;
+    float v26[8]; for (uint e = 0; e < 8; ++e) v26[e] = exp(v25[e]);
+    const float v27 = v9 - v24;
+    const float v28 = exp(v27);
+    const float v29 = v10 * v28;
+    float v30 = 0.0f;
+    for (uint e = 0; e < 8; ++e) v30 += v26[e];
+    v30 += simd_shuffle_xor(v30, 1u);
+    v30 += simd_shuffle_xor(v30, 8u);
+    const float v31 = v29 + v30;
+    float v32[16]; for (uint e = 0; e < 16; ++e) v32[e] = v11[e] * v28;
     simdgroup_float8x8 v33[1][8];
-    v33[0][0] = v32[0][0]; v33[0][1] = v32[0][1]; v33[0][2] = v32[0][2]; v33[0][3] = v32[0][3]; v33[0][4] = v32[0][4]; v33[0][5] = v32[0][5]; v33[0][6] = v32[0][6]; v33[0][7] = v32[0][7];
+    v33[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][3] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][4] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][5] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][6] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); v33[0][7] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 v34[1][8];
+    v34[0][0] = v33[0][0]; v34[0][1] = v33[0][1]; v34[0][2] = v33[0][2]; v34[0][3] = v33[0][3]; v34[0][4] = v33[0][4]; v34[0][5] = v33[0][5]; v34[0][6] = v33[0][6]; v34[0][7] = v33[0][7];
     {
       simdgroup_float8x8 a_frag, b_frag[8];
-      a_frag.thread_elements()[0] = v25[0]; a_frag.thread_elements()[1] = v25[1];
-      simdgroup_load(b_frag[0], v13 + 0 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v13 + 0 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v13 + 0 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v13 + 0 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v13 + 0 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v13 + 0 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v13 + 0 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v13 + 0 + 0 + 8 * 7, 64);
-      simdgroup_multiply_accumulate(v33[0][0], a_frag, b_frag[0], v33[0][0]); simdgroup_multiply_accumulate(v33[0][1], a_frag, b_frag[1], v33[0][1]); simdgroup_multiply_accumulate(v33[0][2], a_frag, b_frag[2], v33[0][2]); simdgroup_multiply_accumulate(v33[0][3], a_frag, b_frag[3], v33[0][3]); simdgroup_multiply_accumulate(v33[0][4], a_frag, b_frag[4], v33[0][4]); simdgroup_multiply_accumulate(v33[0][5], a_frag, b_frag[5], v33[0][5]); simdgroup_multiply_accumulate(v33[0][6], a_frag, b_frag[6], v33[0][6]); simdgroup_multiply_accumulate(v33[0][7], a_frag, b_frag[7], v33[0][7]);
-      a_frag.thread_elements()[0] = v25[2]; a_frag.thread_elements()[1] = v25[3];
-      simdgroup_load(b_frag[0], v13 + 512 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v13 + 512 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v13 + 512 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v13 + 512 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v13 + 512 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v13 + 512 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v13 + 512 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v13 + 512 + 0 + 8 * 7, 64);
-      simdgroup_multiply_accumulate(v33[0][0], a_frag, b_frag[0], v33[0][0]); simdgroup_multiply_accumulate(v33[0][1], a_frag, b_frag[1], v33[0][1]); simdgroup_multiply_accumulate(v33[0][2], a_frag, b_frag[2], v33[0][2]); simdgroup_multiply_accumulate(v33[0][3], a_frag, b_frag[3], v33[0][3]); simdgroup_multiply_accumulate(v33[0][4], a_frag, b_frag[4], v33[0][4]); simdgroup_multiply_accumulate(v33[0][5], a_frag, b_frag[5], v33[0][5]); simdgroup_multiply_accumulate(v33[0][6], a_frag, b_frag[6], v33[0][6]); simdgroup_multiply_accumulate(v33[0][7], a_frag, b_frag[7], v33[0][7]);
-      a_frag.thread_elements()[0] = v25[4]; a_frag.thread_elements()[1] = v25[5];
-      simdgroup_load(b_frag[0], v13 + 1024 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v13 + 1024 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v13 + 1024 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v13 + 1024 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v13 + 1024 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v13 + 1024 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v13 + 1024 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v13 + 1024 + 0 + 8 * 7, 64);
-      simdgroup_multiply_accumulate(v33[0][0], a_frag, b_frag[0], v33[0][0]); simdgroup_multiply_accumulate(v33[0][1], a_frag, b_frag[1], v33[0][1]); simdgroup_multiply_accumulate(v33[0][2], a_frag, b_frag[2], v33[0][2]); simdgroup_multiply_accumulate(v33[0][3], a_frag, b_frag[3], v33[0][3]); simdgroup_multiply_accumulate(v33[0][4], a_frag, b_frag[4], v33[0][4]); simdgroup_multiply_accumulate(v33[0][5], a_frag, b_frag[5], v33[0][5]); simdgroup_multiply_accumulate(v33[0][6], a_frag, b_frag[6], v33[0][6]); simdgroup_multiply_accumulate(v33[0][7], a_frag, b_frag[7], v33[0][7]);
-      a_frag.thread_elements()[0] = v25[6]; a_frag.thread_elements()[1] = v25[7];
-      simdgroup_load(b_frag[0], v13 + 1536 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v13 + 1536 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v13 + 1536 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v13 + 1536 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v13 + 1536 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v13 + 1536 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v13 + 1536 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v13 + 1536 + 0 + 8 * 7, 64);
-      simdgroup_multiply_accumulate(v33[0][0], a_frag, b_frag[0], v33[0][0]); simdgroup_multiply_accumulate(v33[0][1], a_frag, b_frag[1], v33[0][1]); simdgroup_multiply_accumulate(v33[0][2], a_frag, b_frag[2], v33[0][2]); simdgroup_multiply_accumulate(v33[0][3], a_frag, b_frag[3], v33[0][3]); simdgroup_multiply_accumulate(v33[0][4], a_frag, b_frag[4], v33[0][4]); simdgroup_multiply_accumulate(v33[0][5], a_frag, b_frag[5], v33[0][5]); simdgroup_multiply_accumulate(v33[0][6], a_frag, b_frag[6], v33[0][6]); simdgroup_multiply_accumulate(v33[0][7], a_frag, b_frag[7], v33[0][7]);
+      a_frag.thread_elements()[0] = v26[0]; a_frag.thread_elements()[1] = v26[1];
+      simdgroup_load(b_frag[0], v14 + 0 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v14 + 0 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v14 + 0 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v14 + 0 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v14 + 0 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v14 + 0 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v14 + 0 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v14 + 0 + 0 + 8 * 7, 64);
+      simdgroup_multiply_accumulate(v34[0][0], a_frag, b_frag[0], v34[0][0]); simdgroup_multiply_accumulate(v34[0][1], a_frag, b_frag[1], v34[0][1]); simdgroup_multiply_accumulate(v34[0][2], a_frag, b_frag[2], v34[0][2]); simdgroup_multiply_accumulate(v34[0][3], a_frag, b_frag[3], v34[0][3]); simdgroup_multiply_accumulate(v34[0][4], a_frag, b_frag[4], v34[0][4]); simdgroup_multiply_accumulate(v34[0][5], a_frag, b_frag[5], v34[0][5]); simdgroup_multiply_accumulate(v34[0][6], a_frag, b_frag[6], v34[0][6]); simdgroup_multiply_accumulate(v34[0][7], a_frag, b_frag[7], v34[0][7]);
+      a_frag.thread_elements()[0] = v26[2]; a_frag.thread_elements()[1] = v26[3];
+      simdgroup_load(b_frag[0], v14 + 512 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v14 + 512 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v14 + 512 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v14 + 512 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v14 + 512 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v14 + 512 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v14 + 512 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v14 + 512 + 0 + 8 * 7, 64);
+      simdgroup_multiply_accumulate(v34[0][0], a_frag, b_frag[0], v34[0][0]); simdgroup_multiply_accumulate(v34[0][1], a_frag, b_frag[1], v34[0][1]); simdgroup_multiply_accumulate(v34[0][2], a_frag, b_frag[2], v34[0][2]); simdgroup_multiply_accumulate(v34[0][3], a_frag, b_frag[3], v34[0][3]); simdgroup_multiply_accumulate(v34[0][4], a_frag, b_frag[4], v34[0][4]); simdgroup_multiply_accumulate(v34[0][5], a_frag, b_frag[5], v34[0][5]); simdgroup_multiply_accumulate(v34[0][6], a_frag, b_frag[6], v34[0][6]); simdgroup_multiply_accumulate(v34[0][7], a_frag, b_frag[7], v34[0][7]);
+      a_frag.thread_elements()[0] = v26[4]; a_frag.thread_elements()[1] = v26[5];
+      simdgroup_load(b_frag[0], v14 + 1024 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v14 + 1024 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v14 + 1024 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v14 + 1024 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v14 + 1024 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v14 + 1024 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v14 + 1024 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v14 + 1024 + 0 + 8 * 7, 64);
+      simdgroup_multiply_accumulate(v34[0][0], a_frag, b_frag[0], v34[0][0]); simdgroup_multiply_accumulate(v34[0][1], a_frag, b_frag[1], v34[0][1]); simdgroup_multiply_accumulate(v34[0][2], a_frag, b_frag[2], v34[0][2]); simdgroup_multiply_accumulate(v34[0][3], a_frag, b_frag[3], v34[0][3]); simdgroup_multiply_accumulate(v34[0][4], a_frag, b_frag[4], v34[0][4]); simdgroup_multiply_accumulate(v34[0][5], a_frag, b_frag[5], v34[0][5]); simdgroup_multiply_accumulate(v34[0][6], a_frag, b_frag[6], v34[0][6]); simdgroup_multiply_accumulate(v34[0][7], a_frag, b_frag[7], v34[0][7]);
+      a_frag.thread_elements()[0] = v26[6]; a_frag.thread_elements()[1] = v26[7];
+      simdgroup_load(b_frag[0], v14 + 1536 + 0 + 8 * 0, 64); simdgroup_load(b_frag[1], v14 + 1536 + 0 + 8 * 1, 64); simdgroup_load(b_frag[2], v14 + 1536 + 0 + 8 * 2, 64); simdgroup_load(b_frag[3], v14 + 1536 + 0 + 8 * 3, 64); simdgroup_load(b_frag[4], v14 + 1536 + 0 + 8 * 4, 64); simdgroup_load(b_frag[5], v14 + 1536 + 0 + 8 * 5, 64); simdgroup_load(b_frag[6], v14 + 1536 + 0 + 8 * 6, 64); simdgroup_load(b_frag[7], v14 + 1536 + 0 + 8 * 7, 64);
+      simdgroup_multiply_accumulate(v34[0][0], a_frag, b_frag[0], v34[0][0]); simdgroup_multiply_accumulate(v34[0][1], a_frag, b_frag[1], v34[0][1]); simdgroup_multiply_accumulate(v34[0][2], a_frag, b_frag[2], v34[0][2]); simdgroup_multiply_accumulate(v34[0][3], a_frag, b_frag[3], v34[0][3]); simdgroup_multiply_accumulate(v34[0][4], a_frag, b_frag[4], v34[0][4]); simdgroup_multiply_accumulate(v34[0][5], a_frag, b_frag[5], v34[0][5]); simdgroup_multiply_accumulate(v34[0][6], a_frag, b_frag[6], v34[0][6]); simdgroup_multiply_accumulate(v34[0][7], a_frag, b_frag[7], v34[0][7]);
     }
-    float v34[16];  // this lane's elements of the dot result, from its fragment registers
-    v34[0] = v33[0][0].thread_elements()[0]; v34[1] = v33[0][0].thread_elements()[1]; v34[2] = v33[0][1].thread_elements()[0]; v34[3] = v33[0][1].thread_elements()[1]; v34[4] = v33[0][2].thread_elements()[0]; v34[5] = v33[0][2].thread_elements()[1]; v34[6] = v33[0][3].thread_elements()[0]; v34[7] = v33[0][3].thread_elements()[1]; v34[8] = v33[0][4].thread_elements()[0]; v34[9] = v33[0][4].thread_elements()[1]; v34[10] = v33[0][5].thread_elements()[0]; v34[11] = v33[0][5].thread_elements()[1]; v34[12] = v33[0][6].thread_elements()[0]; v34[13] = v33[0][6].thread_elements()[1]; v34[14] = v33[0][7].thread_elements()[0]; v34[15] = v33[0][7].thread_elements()[1];
-    float v35[16]; for (uint e = 0; e < 16; ++e) v35[e] = v31[e] + v34[e];
-    v8 = v23;
-    v9 = v30;
-    for (uint e = 0; e < 16; ++e) v10[e] = v35[e];
+    float v35[16];  // this lane's elements of the dot result, from its fragment registers
+    v35[0] = v34[0][0].thread_elements()[0]; v35[1] = v34[0][0].thread_elements()[1]; v35[2] = v34[0][1].thread_elements()[0]; v35[3] = v34[0][1].thread_elements()[1]; v35[4] = v34[0][2].thread_elements()[0]; v35[5] = v34[0][2].thread_elements()[1]; v35[6] = v34[0][3].thread_elements()[0]; v35[7] = v34[0][3].thread_elements()[1]; v35[8] = v34[0][4].thread_elements()[0]; v35[9] = v34[0][4].thread_elements()[1]; v35[10] = v34[0][5].thread_elements()[0]; v35[11] = v34[0][5].thread_elements()[1]; v35[12] = v34[0][6].thread_elements()[0]; v35[13] = v34[0][6].thread_elements()[1]; v35[14] = v34[0][7].thread_elements()[0]; v35[15] = v34[0][7].thread_elements()[1];
+    float v36[16]; for (uint e = 0; e < 16; ++e) v36[e] = v32[e] + v35[e];
+    v9 = v24;
+    v10 = v31;
+    for (uint e = 0; e < 16; ++e) v11[e] = v36[e];
   }
-  const uint v36 = program.y * 64;
-  float v37[16]; for (uint e = 0; e < 16; ++e) v37[e] = v10[e] / v9;
-  for (uint e = 0; e < 16; ++e) out[(v0 + sg * 8u + (lane / 2u) % 4u + 4u * (lane / 16u)) * ldo + v36 + e / 2u * 8u + 2u * (lane % 2u) + 4u * ((lane / 8u) % 2u) + e % 2u] = v37[e];
+  const uint v37 = program.y * 64;
+  float v38[16]; for (uint e = 0; e < 16; ++e) v38[e] = v11[e] / v10;
+  for (uint e = 0; e < 16; ++e) out[(v0 + sg * 8u + (lane / 2u) % 4u + 4u * (lane / 16u)) * ldo + v37 + e / 2u * 8u + 2u * (lane % 2u) + 4u * ((lane / 8u) % 2u) + e % 2u] = v38[e];
 }

@@ -4,14 +4,16 @@
 // The reference is the same loop with the host doing the sampling: download the logits, argmax on the CPU, look up
 // the embedding row on the CPU, upload x. Both use the same GPU decode layers (verified against prefill rows by
 // decode_gpu_test), so this isolates the new kernels (embed, argmax) and the chaining through `tokens`. The two token
-// sequences must be identical, at 1 and 4 tokens in flight. Separately: embed is bit-exact, and argmax breaks ties
-// toward the lowest index, also across its 4096-wide sweep tiles.
+// sequences must be identical, at 1 and 4 tokens in flight. A prompt run by run_prefill, whole or in chunks, must
+// give the logits and the token that running it through the loop gives. Separately: embed is bit-exact, and argmax
+// breaks ties toward the lowest index, also across its 4096-wide sweep tiles.
 #include "backends.hpp"
 #include "gemv_harness.hpp"
 #include "gpu_test.hpp"
 #include "row_kernels_harness.hpp"
 
 #include "../kernels/decode_block.hpp"
+#include "../kernels/prefill_block.hpp"
 
 #include <print>
 #include <string>
@@ -23,7 +25,7 @@ using namespace plgpu_test;
 namespace k = plgpu_kernels;
 using S = k::BlockShape;
 constexpr auto F = Format::q4;
-constexpr int kLayers = 2, kVocab = 512, kSteps = 12, kFirst = 7;
+constexpr int kLayers = 2, kVocab = 512, kSteps = 12, kFirst = 7, kPrompt = 150;
 
 HostWeights<F> random_q4(std::size_t n, float scale, unsigned seed) {
     return quantize_values<F>(random_floats(n, -scale, scale, seed));
@@ -41,7 +43,7 @@ template <template <auto> class KernelT, class Device>
 bool run(const char* name, const Device& dev) {
     auto kernels = k::load_token_kernels<KernelT, F>(dev);
     if (!kernels) return report(false, std::string(name) + " load: " + kernels.error());
-    auto m = k::make_decode_model<F>(dev, kLayers, kVocab, kSteps);
+    auto m = k::make_decode_model<F>(dev, kLayers, kVocab, kPrompt);
 
     // Weights: random q4, small enough that activations stay moderate through the residual adds.
     auto set = [&](const auto& dst, const HostWeights<F>& src) {
@@ -105,10 +107,44 @@ bool run(const char* name, const Device& dev) {
         if (auto e = k::decode_tokens<F>(dev, *kernels, m, 0, kSteps, depth); !e) {
             return report(false, std::string(name) + " decode_tokens: " + e.error());
         }
-        const auto got = dev.download(m.tokens);
+        auto got = dev.download(m.tokens);
+        got.resize(want.size());
         std::string seq;
         for (int v : got) seq += std::to_string(v) + " ";
         ok &= report(got == want, std::format("{} GPU-sampled loop, depth {}: {}", name, depth, seq));
+    }
+
+    // A prompt of 150 tokens: 3 blocks of 64 rows, the last one padded, as one chunk, as two and as three.
+    // In f32, like the loop's KV caches.
+    constexpr k::PrefillConfig kConfig =
+        kIsMetal<Device>
+            ? k::PrefillConfig{k::Precision::f32, 32, 16, 128, 64, 16, 256, k::WeightLayout::rows, k::Precision::f32}
+            : k::kWebGpuPrefill;
+    auto prefill = k::load_prefill_kernels<KernelT, F, S, kConfig>(dev);
+    if (!prefill) return report(false, std::string(name) + " prefill load: " + prefill.error());
+    std::vector<int> prompt;
+    for (int t = 0; t < kPrompt; ++t) prompt.push_back((t * 37 + 11) % kVocab);
+    prompt.push_back(-1);
+    dev.upload(m.tokens, prompt);
+    for (int t = 0; t < kPrompt; ++t) {
+        auto batch = dev.batch();
+        if (!k::encode_token<F>(batch, *kernels, m, t, t, t == kPrompt - 1) || !batch.run()) {
+            return report(false, std::string(name) + " prompt through the loop");
+        }
+    }
+    const std::vector<float> logits = dev.download(m.logits);
+    const int next = dev.download(m.tokens)[kPrompt];
+    for (int chunk : {192, 128, 64}) {
+        dev.upload(m.tokens, prompt);
+        auto buffers = k::make_prefill_buffers<S, kConfig>(dev, kPrompt, chunk);
+        if (auto e = k::run_prefill<F>(dev, *prefill, *kernels, m, buffers, kPrompt); !e) {
+            return report(false, std::string(name) + " run_prefill: " + e.error());
+        }
+        const double err = max_scaled_error(dev.download(m.logits), std::vector<double>(logits.begin(), logits.end()));
+        const int got = dev.download(m.tokens)[kPrompt];
+        ok &= report(got == next && err <= 1e-4,
+                     std::format("{} prompt of {} in chunks of {}: token {} (want {}), logits' error {:.1e}", name,
+                                 kPrompt, chunk, got, next, err));
     }
 
     // argmax ties: lowest index wins, within one tile and across tiles of a larger vocabulary.

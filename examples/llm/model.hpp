@@ -147,7 +147,7 @@ template <class S, k::Format F, k::Precision KV, class Device>
 using Model = decltype(k::make_decode_model<F, S, KV>(std::declval<const Device&>(), 1, 1, 1));
 
 // Load the checkpoint in `dir` into a decode model in format F with room for max_tokens tokens and KV caches of max_len
-// positions, a multiple of 32, in precision KV. With `cache`, the converted weights are read from a file next to the
+// positions, in precision KV. With `cache`, the converted weights are read from a file next to the
 // checkpoint, which the first load writes: `cache` names the format in the file's name.
 template <class S, k::Format F, k::Precision KV = k::Precision::f32, class Device>
 std::expected<Model<S, F, KV, Device>, std::string> load(const Device& dev, const std::string& dir, int max_tokens,
