@@ -205,11 +205,14 @@ Llama needs the same two files from
 [meta-llama/Llama-3.2-1B-Instruct](https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct), after accepting its license
 there.
 
+Leave out the question to have a conversation: `llm` then reads one message per line.
+
 | Option | Values |
 |---|---|
 | `--format` | `q4`, `q8` (default) or `bf16`: smaller and faster to more accurate. |
 | `--backend` | `metal`, `cuda`, `webgpu` or `opencl`. The default is the first one in your build. |
 | `--cache` | Keeps the converted weights in the model's folder, so later runs with `--cache` start in seconds. |
+| `--context` | How many tokens a conversation can hold (default 4096). |
 | `--temperature` | 0 (default) always takes the likeliest token; 0.7 is usual for varied text. Also `--top-k`, `--top-p` and `--seed`. |
 
 ### In a browser

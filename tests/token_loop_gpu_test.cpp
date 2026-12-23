@@ -147,6 +147,18 @@ bool run(const char* name, const Device& dev) {
                                  kPrompt, chunk, got, next, err));
     }
 
+    // The same prompt in two calls, as a conversation's next message runs: the second starts over the first one's
+    // caches.
+    dev.upload(m.tokens, prompt);
+    auto buffers = k::make_prefill_buffers<S, kConfig>(dev, kPrompt, 64);
+    if (!k::run_prefill<F>(dev, *prefill, *kernels, m, buffers, 100)) return report(false, "run_prefill of 100");
+    dev.upload(m.tokens, prompt);  // it picked tokens[100]
+    if (!k::run_prefill<F>(dev, *prefill, *kernels, m, buffers, kPrompt, 64))
+        return report(false, "run_prefill from 64");
+    const double err = max_scaled_error(dev.download(m.logits), std::vector<double>(logits.begin(), logits.end()));
+    ok &= report(dev.download(m.tokens)[kPrompt] == next && err <= 1e-4,
+                 std::format("{} prompt of {} continued from 64: logits' error {:.1e}", name, kPrompt, err));
+
     // argmax ties: lowest index wins, within one tile and across tiles of a larger vocabulary.
     for (auto [vocab, a, b] : {std::tuple{512, 300, 37}, std::tuple{10000, 9999, 5000}}) {
         std::vector<float> logits(std::size_t(vocab), 0.0f);

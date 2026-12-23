@@ -1,8 +1,11 @@
 // Generate text with Qwen3-0.6B, Qwen3-8B or Llama 3.2 1B on plgpu's kernels.
 //
-//   llm <model dir> "prompt" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
+//   llm <model dir> ["prompt"] [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] [--tokens N] [--depth D]
 //       [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] [--no-prefill] [--warmup]
-//       [--cache]
+//       [--cache] [--context N]
+//
+// Without a prompt, it reads messages from standard input, one per line, and answers each in one conversation of up to
+// N tokens (--context, default 4096), which sets the KV caches' size.
 //
 // The backends are the ones this build has; the default is the first of them.
 // The default format is q8: q4 is faster and takes half the memory, but gets more answers wrong.
@@ -42,12 +45,16 @@
 #include <cstdio>
 #include <expected>
 #include <format>
+#include <iostream>
 #include <optional>
 #include <print>
 #include <random>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -55,8 +62,9 @@ namespace k = plgpu_kernels;
 using Clock = std::chrono::steady_clock;
 
 struct Options {
-    std::string dir, prompt, format = "q8", backend;
-    int tokens = 200, depth = 4;
+    std::string dir, format = "q8", backend;
+    std::optional<std::string> prompt;  // none: a conversation
+    int tokens = 200, depth = 4, context = 4096;
     bool raw = false, ids = false, prefill = true, warmup = false, cache = false;
     k::Sampling sampling;
 };
@@ -72,17 +80,22 @@ double weight_bytes_per_token() {
     return params * k::kBytesPerWeight<F>;
 }
 
+// Answer o.prompt, or without one, each line of stdin as the next message of one conversation.
 template <class S, k::Format F, template <auto> class KernelT, k::PrefillConfig kP, class Device>
 int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
-    const std::string text = S::kTextStart + (o.raw ? o.prompt : S::kChatBefore + o.prompt + S::kChatAfter);
-    const std::vector<int> prompt = tok.encode(text);
-    const int p = int(prompt.size());
-    if (p == 0 || p >= S::kMaxContext) {
-        std::println(stderr, "the prompt is {} tokens; it needs at least 1 and {} takes fewer than {}", p, S::kName,
-                     S::kMaxContext);
-        return 1;
-    }
-    const int max_tokens = p + std::min(o.tokens, S::kMaxContext - p);
+    auto message = [&](const std::string& text) { return o.raw ? text : S::kChatBefore + text + S::kChatAfter; };
+    std::vector<int> history;  // the conversation's tokens so far, the message to answer included
+    // Add a message. False if the conversation then has no room for an answer.
+    auto add = [&](const std::string& text, int room) {
+        history.append_range(tok.encode(text));
+        if (!history.empty() && int(history.size()) < room) return true;
+        std::println(stderr, "the text is {} tokens; it needs at least 1 and fewer than {}", history.size(), room);
+        return false;
+    };
+    if (o.prompt && !add(S::kTextStart + message(*o.prompt), S::kMaxContext)) return 1;
+    const int max_tokens =
+        std::min(o.prompt ? int(history.size()) + std::min(o.tokens, S::kMaxContext) : o.context, S::kMaxContext);
+
     auto t0 = Clock::now();
     auto kernels = k::load_token_kernels<KernelT, F, S, kP.kv_cache>(dev);
     if (!kernels) {
@@ -104,83 +117,103 @@ int generate(const Device& dev, const Options& o, const llm::Tokenizer& tok) {
     model->sampling = o.sampling;
     if (o.sampling.temperature > 0.0f) std::println(stderr, "seed: {}", o.sampling.seed);
 
-    std::vector<int> init(std::size_t(max_tokens) + 1, -1);
-    std::copy(prompt.begin(), prompt.end(), init.begin());
-    dev.upload(model->tokens, init);
-
-    // Token t runs at position t; prompt tokens before the last one don't sample (their successor is known).
     k::Submissions in_flight(dev, o.depth);
     auto ok = [](const std::expected<void, std::string>& r) {
         if (!r) std::println(stderr, "decoding failed: {}", r.error());
         return r.has_value();
     };
-    auto submit = [&](int t) {
-        return ok(in_flight.submit(
-            [&](auto& batch) { return k::encode_token<F>(batch, *kernels, *model, t, t, t >= p - 1); }));
+    int cached = 0;  // the KV caches hold history[0 .. cached)
+
+    // Generate the answer to history, add it and print it.
+    auto answer = [&] {
+        const int p = int(history.size()), limit = p + std::min(o.tokens, max_tokens - p);
+        std::vector<int> tokens = history;
+        tokens.resize(std::size_t(max_tokens) + 1, -1);
+        dev.upload(model->tokens, tokens);
+        // Token t runs at position t; prompt tokens before the last one don't sample (their successor is known).
+        auto submit = [&](int t) {
+            return ok(in_flight.submit(
+                [&](auto& batch) { return k::encode_token<F>(batch, *kernels, *model, t, t, t >= p - 1); }));
+        };
+        // The prefill starts at a whole block of rows, so the last cached tokens may run again.
+        const int start = o.prefill ? cached / k::kPrefillRows * k::kPrefillRows : cached;
+        // Prefill activations and weight scratch: setup, like the model, so not timed.
+        std::optional buffers = k::make_prefill_buffers<S, kP>(dev, o.prefill ? p : 1);
+        // Writes the caches and tokens[p] the same way each time, so a warm-up run changes nothing.
+        auto run_prompt = [&] {
+            if (o.prefill) {
+                // It also writes tokens[p], the first generated token.
+                return ok(k::run_prefill<F>(dev, *prefill_kernels, *kernels, *model, *buffers, p, start));
+            }
+            for (int t = start; t < p - 1; ++t) {
+                if (!submit(t)) return false;
+            }
+            return ok(in_flight.wait_all());
+        };
+        for (int i = 0; o.warmup && i < 5; ++i) {
+            if (!run_prompt()) return false;
+        }
+        auto t0 = Clock::now();
+        if (!run_prompt()) return false;
+        const double prompt_s = seconds_since(t0);
+        buffers.reset();  // up to 0.3 MB per row
+
+        // Generate in chunks, reading the tokens back after each to print them and look for the end. The prefill has
+        // already written tokens[p], so the first chunk may have nothing to submit.
+        constexpr int kChunk = 16;
+        std::vector<int> out;
+        bool done = false;
+        t0 = Clock::now();
+        const int first_step = o.prefill ? p : p - 1;
+        int t = first_step;
+        do {
+            const int end = std::min(t + kChunk, limit - 1);
+            for (; t < end; ++t) {
+                if (!submit(t)) return false;
+            }
+            if (!ok(in_flight.wait_all())) return false;
+            const std::vector<int> ids = dev.download(model->tokens);
+            for (int i = p + int(out.size()); i <= t && !done; ++i) {
+                const int id = ids[std::size_t(i)];
+                out.push_back(id);
+                done = std::ranges::contains(S::kEnd, id);
+                if (!done && !o.ids) std::fputs(tok.decode(id).c_str(), stdout);
+            }
+            std::fflush(stdout);
+        } while (t < limit - 1 && !done);
+        const double gen_s = seconds_since(t0);
+        if (o.ids) {
+            std::print("prompt:");
+            for (int id : history) std::print(" {}", id);
+            std::print("\noutput:");
+            for (int id : out) std::print(" {}", id);
+        }
+        std::println("");
+        std::fflush(stdout);  // the text before the stats on stderr
+        // Decode steps run: not the prefill's token, but also the steps a chunk ran past the end marker.
+        const int steps = t - first_step;
+        const std::string speed =
+            steps == 0 ? "no decode steps"
+                       : std::format("{:.1f} tokens/s ({:.2f} ms/token, {:.0f} MB of weights read per token)",
+                                     steps / gen_s, gen_s / steps * 1e3, weight_bytes_per_token<S, F>() / 1e6);
+        std::println(stderr, "prompt: {} tokens, {:.1f} tokens/s | generated: {} tokens, {}", p - start,
+                     (o.prefill ? p - start : p - 1 - start) / prompt_s, out.size(), speed);
+
+        history.append_range(std::span(out).first(out.size() - done));  // kTurnEnd spells the end token
+        cached = std::min(t, int(history.size()));
+        return true;
     };
 
-    // Prefill activations and weight scratch: setup, like the model, so not timed.
-    std::optional buffers = k::make_prefill_buffers<S, kP>(dev, o.prefill ? p : 1);
-    // Writes the caches and tokens[p] the same way each time, so a warm-up run changes nothing.
-    auto run_prompt = [&] {
-        if (o.prefill) {
-            // It also writes tokens[p], the first generated token.
-            return ok(k::run_prefill<F>(dev, *prefill_kernels, *kernels, *model, *buffers, p));
-        }
-        for (int t = 0; t < p - 1; ++t) {
-            if (!submit(t)) return false;
-        }
-        return ok(in_flight.wait_all());
-    };
-    for (int i = 0; o.warmup && i < 5; ++i) {
-        if (!run_prompt()) return 1;
+    if (o.prompt) return answer() ? 0 : 1;
+    const bool terminal = isatty(STDIN_FILENO);
+    std::string line;
+    while (true) {
+        if (terminal) std::print(stderr, "> ");
+        if (!std::getline(std::cin, line)) return 0;
+        if (line.empty()) continue;
+        const std::string before = history.empty() ? S::kTextStart : o.raw ? "" : S::kTurnEnd;
+        if (!add(before + message(line), max_tokens) || !answer()) return 1;
     }
-    t0 = Clock::now();
-    if (!run_prompt()) return 1;
-    const double prompt_s = seconds_since(t0);
-    buffers.reset();  // up to 0.3 MB per prompt token
-
-    // Generate in chunks, reading the tokens back after each to print them and look for the end. The prefill has
-    // already written tokens[p], so the first chunk may have nothing to submit.
-    constexpr int kChunk = 16;
-    std::vector<int> out;
-    bool done = false;
-    t0 = Clock::now();
-    const int first_step = o.prefill ? p : p - 1;
-    int t = first_step;
-    do {
-        const int end = std::min(t + kChunk, max_tokens - 1);
-        for (; t < end; ++t) {
-            if (!submit(t)) return 1;
-        }
-        if (!ok(in_flight.wait_all())) return 1;
-        const std::vector<int> ids = dev.download(model->tokens);
-        for (int i = p + int(out.size()); i <= t && !done; ++i) {
-            const int id = ids[std::size_t(i)];
-            out.push_back(id);
-            done = std::ranges::contains(S::kEnd, id);
-            if (!done && !o.ids) std::fputs(tok.decode(id).c_str(), stdout);
-        }
-        std::fflush(stdout);
-    } while (t < max_tokens - 1 && !done);
-    const double gen_s = seconds_since(t0);
-    if (o.ids) {
-        std::print("prompt:");
-        for (int id : prompt) std::print(" {}", id);
-        std::print("\noutput:");
-        for (int id : out) std::print(" {}", id);
-    }
-    std::println("");
-    std::fflush(stdout);  // the text before the stats on stderr
-    // Decode steps run: not the prefill's token, but also the steps a chunk ran past the end marker.
-    const int steps = t - first_step;
-    const std::string speed =
-        steps == 0 ? "no decode steps"
-                   : std::format("{:.1f} tokens/s ({:.2f} ms/token, {:.0f} MB of weights read per token)",
-                                 steps / gen_s, gen_s / steps * 1e3, weight_bytes_per_token<S, F>() / 1e6);
-    std::println(stderr, "prompt: {} tokens, {:.1f} tokens/s | generated: {} tokens, {}", p,
-                 (o.prefill ? p : p - 1) / prompt_s, out.size(), speed);
-    return 0;
 }
 
 template <template <auto> class KernelT, k::PrefillConfig C, class Device>
@@ -228,6 +261,8 @@ int main(int argc, char** argv) {
             o.tokens = parse_count(value());
         } else if (a == "--depth") {
             o.depth = parse_count(value());
+        } else if (a == "--context") {
+            o.context = parse_count(value());
         } else if (a == "--temperature") {
             temperature = parse_number<float>(value()).value_or(-1.0f);
         } else if (a == "--top-k") {
@@ -250,15 +285,15 @@ int main(int argc, char** argv) {
             positional.push_back(a);
         }
     }
-    if (positional.size() != 2) {
+    if (positional.empty() || positional.size() > 2) {
         std::println(stderr,
-                     "usage: llm <model dir> \"prompt\" [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] "
+                     "usage: llm <model dir> [\"prompt\"] [--format q4|q8|bf16] [--backend metal|webgpu|opencl|cuda] "
                      "[--tokens N] [--depth D] [--temperature T [--top-k K] [--top-p P] [--seed S]] [--raw] [--ids] "
-                     "[--no-prefill] [--warmup] [--cache]");
+                     "[--no-prefill] [--warmup] [--cache] [--context N]");
         return 2;
     }
-    if (o.tokens == 0 || o.depth == 0) {
-        std::println(stderr, "--tokens and --depth take a whole number of at least 1");
+    if (o.tokens == 0 || o.depth == 0 || o.context == 0) {
+        std::println(stderr, "--tokens, --depth and --context take a whole number of at least 1");
         return 2;
     }
     const float temp = temperature.value_or(0.0f);
@@ -271,7 +306,7 @@ int main(int argc, char** argv) {
     }
     o.sampling = {.temperature = temp, .top_k = o.sampling.top_k, .top_p = *top_p, .seed = *seed};
     o.dir = positional[0];
-    o.prompt = positional[1];
+    if (positional.size() == 2) o.prompt = positional[1];
 
     auto tok = llm::Tokenizer::load(o.dir + "/tokenizer.json");
     if (!tok) {

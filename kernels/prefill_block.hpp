@@ -504,17 +504,18 @@ std::expected<void, std::string> encode_prefill(Batch& batch, const Kernels& k, 
     return encode_pick(batch, tk, m, count - 1);
 }
 
-// Run the prefill of tokens[0 .. count): in chunks of the buffers' rows, and each in several submissions if it's long.
-// A long prompt through a large model takes seconds, and the GPU can't draw the screen in the middle of a submission.
+// Run the prefill of tokens[start .. count), the caches holding those before `start`, a multiple of 64: in chunks of
+// the buffers' rows, and each in several submissions if it's long. A long prompt through a large model takes seconds,
+// and the GPU can't draw the screen in the middle of a submission.
 template <Format F, class Device, class Kernels, class TokenKernels, class Model, class Buffers>
 std::expected<void, std::string> run_prefill(const Device& dev, const Kernels& k, const TokenKernels& tk,
-                                             const Model& m, const Buffers& b, int count) {
+                                             const Model& m, const Buffers& b, int count, int start = 0) {
     using S = typename Kernels::shape;
     // A layer's multiply-adds are about 16 rows * kModel^2. Few enough per submission for 10 to 20 ms on a laptop,
     // where the gaps between submissions still cost nothing.
     constexpr long long kWork = 1LL << 31;
     Submissions in_flight(dev, 2);
-    for (int start = 0; start < count; start += b.rows) {
+    for (; start < count; start += b.rows) {
         const long long layer = (long long)std::min(prefill_rows(count - start), b.rows) * S::kModel * S::kModel;
         const auto group = std::size_t(std::clamp(kWork / layer, 1LL, (long long)m.layers.size()));
         for (std::size_t l = 0; l < m.layers.size(); l += group) {

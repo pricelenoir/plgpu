@@ -44,6 +44,7 @@ struct Qwen3 {
     static constexpr const char* kChatBefore = "<|im_start|>user\n";
     static constexpr const char* kChatAfter =
         "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";  // no thinking
+    static constexpr const char* kTurnEnd = "<|im_end|>\n";            // after an answer, before the next message
     static constexpr std::array kEnd{151645, 151643};                  // <|im_end|>, <|endoftext|>
 };
 
@@ -88,6 +89,7 @@ struct Llama32 {
     static constexpr const char* kTextStart = "<|begin_of_text|>";
     static constexpr const char* kChatBefore = "<|start_header_id|>user<|end_header_id|>\n\n";
     static constexpr const char* kChatAfter = "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+    static constexpr const char* kTurnEnd = "<|eot_id|>";
     static constexpr std::array kEnd{128009, 128001, 128008};  // <|eot_id|>, <|end_of_text|>, <|eom_id|>
 };
 
