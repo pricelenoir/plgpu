@@ -34,11 +34,10 @@ struct DeferredSums {
     std::vector<int> loop;       // carry -> its loop_begin, or -1
     std::vector<bool> replaced;  // a deferred sum, or the add and yield it replaces
 };
-// skip: nodes the shader doesn't have (host_only). None are deferred unless `enabled`.
-constexpr DeferredSums defer_sums(const Graph& g, const std::vector<bool>& skip, bool enabled) {
+// skip: nodes the shader doesn't have (host_only).
+constexpr DeferredSums defer_sums(const Graph& g, const std::vector<bool>& skip) {
     DeferredSums out{std::vector<int>(g.nodes.size(), -1), std::vector<int>(g.nodes.size(), -1),
                      std::vector<bool>(g.nodes.size(), false)};
-    if (!enabled) return out;
     std::vector<int> uses(g.nodes.size(), 0), loop_of(g.nodes.size(), -1), open;
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];

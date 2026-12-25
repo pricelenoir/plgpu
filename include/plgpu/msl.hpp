@@ -1432,7 +1432,7 @@ constexpr detail::text emit(const Graph& g, std::string_view kernel_name, std::s
     };
 
     const std::vector<bool> skip = host_only(g);  // require nodes and what only they use
-    const detail::DeferredSums deferred = detail::defer_sums(g, skip, true);
+    const detail::DeferredSums deferred = detail::defer_sums(g, skip);
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];
         if (skip[i] || (deferred.replaced[i] && n.op != Op::reduce_sum)) continue;

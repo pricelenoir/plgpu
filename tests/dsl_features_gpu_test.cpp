@@ -356,6 +356,7 @@ struct IndexSumArgs {
 // Negative int literals next to unsigned values, and a loop that sums its own index. The 8-bit load in a vector program
 // gives the kernel an _aligned variant, which runs when n is a multiple of 4.
 constexpr void index_sum(plgpu::program<32, 4>& t, const IndexSumArgs& p) {
+    t.program_id();  // unused: the shader then has no program count, and the runtime mustn't bind one
     auto i = t.arange<128>();
     auto u = plgpu::cast<unsigned>(t.load(p.x, i));
     auto s = t.for_range(0, p.n, 1, u, [&](auto j, auto c) { return c + plgpu::cast<unsigned>(j); });

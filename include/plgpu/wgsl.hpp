@@ -58,10 +58,13 @@ inline constexpr int kCountBinding = 31;
 // Whether a kernel's WGSL declares the hidden plgpu_count uniform (the runtime must then bind it). The emitter and
 // webgpu_runtime both call this one function, so the declaration and the binding can't disagree.
 constexpr bool needs_count(const Graph& g) {
+    // An index nothing uses isn't in the shader, and WebGPU drops its count's binding.
+    const std::vector<bool> skip = host_only(g);
     bool uses_gid = false, uses_program = false, grid_3d = false;
-    for (const Node& n : g.nodes) {
-        uses_gid = uses_gid || n.op == Op::global_id;
-        uses_program = uses_program || n.op == Op::program_id;
+    for (std::size_t i = 0; i < g.nodes.size(); ++i) {
+        const Node& n = g.nodes[i];
+        uses_gid = uses_gid || (n.op == Op::global_id && !skip[i]);
+        uses_program = uses_program || (n.op == Op::program_id && !skip[i]);
         grid_3d = grid_3d || (n.op == Op::program_id && n.imm_i > 0);
     }
     return uses_gid || (uses_program && !grid_3d);
@@ -1838,9 +1841,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
 
     const std::vector<bool> skip = host_only(g);  // require nodes and what only they use
 
-    // OpenCL has no subgroups, so every reduction is a round trip through local memory with barriers; CUDA's shuffles
-    // are cheaper, but not free.
-    const detail::DeferredSums deferred = detail::defer_sums(g, skip, cl);
+    const detail::DeferredSums deferred = detail::defer_sums(g, skip);
 
     for (std::size_t i = 0; i < g.nodes.size(); ++i) {
         const Node& n = g.nodes[i];
@@ -3279,7 +3280,7 @@ constexpr Modules emit_modules(const Graph& g, std::string_view kernel_name, std
                     body += kTypeSuffix[ty];
                     body += '(';
                     put(s, false);
-                    body += ", tid, plgpu_scratch);\n";
+                    body += cl ? ", tid, plgpu_scratch);\n" : ", tid);\n";
                 }
                 if (uses_staging) staged_read = true;
                 if (stages.any_shared) shared_added = shared_loaded = true;
