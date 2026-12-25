@@ -83,6 +83,7 @@ using DispatchTiming = plgpu::detail::WallClockTiming;
 
 class Device {
 public:
+    using Backend = plgpu::cuda;  // the language its kernels are compiled to
     using Groups = plgpu::detail::Groups;
 
     // The first GPU (CUDA_VISIBLE_DEVICES picks another).

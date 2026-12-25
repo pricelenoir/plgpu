@@ -196,6 +196,10 @@ plgpu_compile_fail(masked_fill_wraps "static assertion failed: plgpu: max/argmax
 plgpu_compile_fail(require_not_uniform "require\\(\\) conditions may only use uniforms and literals")
 plgpu_compile_fail(bad_local_name "plgpu::named needs an identifier")
 plgpu_compile_fail(narrow_uniform "plgpu: uniform<T> takes int, unsigned or float")
+# Mistakes in a model's math (plgpu/model.hpp).
+plgpu_compile_fail(model_matmul "static assertion failed: plgpu: matmul.x, w.: x is .rows, k. and w is .n, k., with the same k. Here: .rows, 256. and .64, 512.")
+plgpu_compile_fail(model_shapes "plgpu: elementwise math: sizes differ on an axis where neither is 1. Here: .rows, 256. and .128.")
+plgpu_compile_fail(model_not_last "plgpu: logits.. must return one row, the last token's: use last... Here: .rows, 256.")
 plgpu_compile_fail(wgsl_half "plgpu::half buffers need the Metal, OpenCL or CUDA backend")
 plgpu_compile_fail(wgsl_narrow_block "can't load_block an 8-bit or bf16 buffer")
 plgpu_compile_fail(wgsl_workgroup_memory "declares more than 32 KB of WGSL workgroup memory")
@@ -273,6 +277,14 @@ add_test(NAME single_header_compiles
                         for s in metal wgsl opencl cuda; do ${CMAKE_CXX_COMPILER} -std=c++26 -freflection -fsyntax-only \
                         -DSHADER=$s -I${CMAKE_CURRENT_BINARY_DIR}/single examples/compiler_explorer.cpp || exit 1; done"
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+# plgpu/model.hpp: whole plans on the CPU, then every kernel of small models on every backend.
+plgpu_test(model_plan_test tests/model_plan_test.cpp)
+foreach(model IN ITEMS "TinyQwen;q4" "TinyLlama;q4" "TinyGpt;bf16" "TinyGemma;q8")
+  list(GET model 0 name)
+  list(GET model 1 format)
+  plgpu_test(model_gpu_test_${name} tests/model_gpu_test.cpp ${all_backends})
+  target_compile_definitions(model_gpu_test_${name} PRIVATE MODEL=${name} FORMAT=${format})
+endforeach()
 plgpu_test(tune_gpu_test tests/tune_gpu_test.cpp ${all_backends})  # plgpu/tune.hpp
 plgpu_test(tensor_gpu_test tests/tensor_gpu_test.cpp ${all_backends})  # plgpu/tensor.hpp
 if(gpu_backends)
@@ -281,6 +293,9 @@ if(gpu_backends)
   plgpu_program(llm_profile bench/llm_profile.cpp ${gpu_backends})  # the time of each of its kernels
 endif()
 
+if(TARGET plgpu_metal)
+  plgpu_program(llm_from_math examples/llm/from_math.cpp plgpu_metal)  # Qwen3-0.6B with every kernel made from its math
+endif()
 plgpu_program(web_export examples/web/export.cpp plgpu)  # the browser demo's shaders, dispatches and weights
 find_program(NODE node)
 if(NODE)

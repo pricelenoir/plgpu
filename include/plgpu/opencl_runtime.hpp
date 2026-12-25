@@ -71,6 +71,7 @@ using DispatchTiming = plgpu::detail::WallClockTiming;
 
 class Device {
 public:
+    using Backend = plgpu::opencl;  // the language its kernels are compiled to
     using Groups = plgpu::detail::Groups;
 
     static std::expected<Device, std::string> create() {

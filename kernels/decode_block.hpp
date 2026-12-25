@@ -28,7 +28,6 @@
 
 #include <cmath>
 #include <cstddef>
-#include <deque>
 #include <expected>
 #include <optional>
 #include <span>
@@ -226,43 +225,7 @@ std::expected<void, std::string> encode_decode_step(Batch& batch, const Kernels&
     return encode_decode_step<F>(batch, k, b, pos, b.x, b.y);
 }
 
-// Batches submitted ahead of the CPU, at most `depth` at a time: submit() waits for the oldest one when it has to.
-template <class Device>
-class Submissions {
-public:
-    Submissions(const Device& dev, int depth) : dev_(dev), depth_(depth) {}
-
-    // encode(batch) records one batch's dispatches and returns an expected<void, std::string>.
-    template <class Encode>
-    std::expected<void, std::string> submit(Encode&& encode) {
-        if (int(pending_.size()) >= depth_) {
-            if (auto r = wait_oldest(); !r) return r;
-        }
-        auto batch = dev_.batch();
-        if (auto r = encode(batch); !r) return r;
-        pending_.push_back(batch.commit());
-        return {};
-    }
-    std::expected<void, std::string> wait_all() {
-        while (!pending_.empty()) {
-            if (auto r = wait_oldest(); !r) return r;
-        }
-        return {};
-    }
-
-private:
-    const Device& dev_;
-    int depth_;
-    std::deque<decltype(std::declval<const Device&>().batch().commit())> pending_;
-
-    std::expected<void, std::string> wait_oldest() {
-        if (pending_.empty()) return {};
-        auto r = pending_.front().wait();
-        pending_.pop_front();
-        if (!r) return std::unexpected(r.error());
-        return {};
-    }
-};
+using plgpu::model::Submissions;
 
 // Decode `steps` tokens from position pos0 with each step's output as the next step's input, keeping up to `depth`
 // steps submitted ahead of the CPU. Step t reads x (t even) or y (t odd) and writes the other, so the last output is in

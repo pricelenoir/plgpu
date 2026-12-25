@@ -94,6 +94,7 @@ struct DispatchTiming {
 
 class Device {
 public:
+    using Backend = plgpu::wgsl;  // the language its kernels are compiled to
     using Groups = plgpu::detail::Groups;
 
     struct Options {

@@ -28,7 +28,7 @@ inline constexpr unsigned char kGemvHandwrittenBytes[] = {
 inline const char* const kGemvHandwritten = reinterpret_cast<const char*>(kGemvHandwrittenBytes);
 
 // Every format, by reflection over the enum: adding an enumerator adds it to every test and benchmark.
-inline constexpr auto kFormats = std::define_static_array(std::meta::enumerators_of(^^plgpu_kernels::Format));
+inline constexpr auto kFormats = std::define_static_array(std::meta::enumerators_of(^^plgpu::model::Format));
 
 using plgpu_kernels::HostWeights;
 using plgpu_kernels::quantize_values;

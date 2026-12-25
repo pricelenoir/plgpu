@@ -222,6 +222,7 @@ struct DispatchTiming {
 
 class Device {
 public:
+    using Backend = plgpu::metal;  // the language its kernels are compiled to
     // A grid of threadgroups (programs): x, y, z counts.
     struct Groups {
         std::size_t x = 1, y = 1, z = 1;

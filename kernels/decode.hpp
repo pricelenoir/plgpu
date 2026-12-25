@@ -10,6 +10,7 @@
 // scores are spread over many programs, and the loops run to pos + 1 rather than the cache's full length.
 #pragma once
 
+#include <plgpu/model/support.hpp>
 #include <plgpu/plgpu.hpp>
 
 #include "precision.hpp"
@@ -99,21 +100,12 @@ inline constexpr int kDecodeHeads = 2;  // query heads per program
 // loop with an 8-way trace-time-unrolled body: 16 independent K loads per iteration, each coalesced across the
 // simdgroup (consecutive keys are contiguous in the transposed cache). A full 32-pair unroll exceeded GCC's constexpr
 // operation limit in the WGSL emitter.
-//
-// Keys per program: the cache's rows are far apart, so what a program reads of each one is a short read of its own, and
-// DRAM is only fast if that isn't too short. Half needs 128 keys (256 bytes), four per thread. In f32, 32 keys are 128
-// bytes, and more of them made the kernel slower on WebGPU, the backend that keeps its caches in f32.
-template <Precision P>
-inline constexpr int kScoreKeys = P == Precision::f16 ? 128 : 32;
+using plgpu::model::kScoreKeys;
+using plgpu::model::kValueDims;
+using plgpu::model::kValueTile;
+using plgpu::model::score_blocks;
 inline constexpr int kScoreUnroll = 8;
 inline constexpr float kScoreFloor = -1e30f;  // a position without a key: below any real score, and its exp is 0
-inline constexpr int kValueTile = 128;        // decode_values: 4 positions per thread per step
-
-// The key blocks decode_scores runs for a token at pos: whole decode_values tiles.
-template <Precision P>
-constexpr int score_blocks(int pos) {
-    return (pos / kValueTile + 1) * (kValueTile / kScoreKeys<P>);
-}
 
 template <Precision P = Precision::f32>
 struct DecodeScoresArgsT {
@@ -177,7 +169,6 @@ constexpr void decode_scores(plgpu::program<32, kScoreKeys<P> / 32>& t, const De
 // out = (sum e v) / (sum e); no normalized probabilities are ever stored.
 // Pass 2 runs whole tiles without masks: a masked load is a select per element, and this kernel is bound by per-element
 // work. Positions past pos have the floor score, so e is 0 there; the V cache holds finite numbers everywhere.
-inline constexpr int kValueDims = 4;
 template <Precision P = Precision::f32>
 struct DecodeValuesArgsT {
     plgpu::out<float> out;        // [heads * head_dim]

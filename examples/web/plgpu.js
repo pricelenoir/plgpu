@@ -10,14 +10,14 @@ export class Model {
     if (!adapter) throw new Error("This browser has no WebGPU. Try a current Chrome or Edge.");
     const info = await (await get(`${dir}/model.json`)).json();
     const largest = Math.max(...info.buffers.map(([bytes]) => bytes));
-    const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;
+    const { maxStorageBufferBindingSize, maxBufferSize, maxComputeWorkgroupStorageSize } = adapter.limits;
     if (largest > Math.min(maxStorageBufferBindingSize, maxBufferSize)) {
       throw new Error(`This GPU's buffers are too small: the model needs ${largest} bytes in one.`);
     }
     const wanted = adapter.features.has("subgroups") ? ["subgroups"] : [];
     const device = await adapter.requestDevice({
       requiredFeatures: wanted,
-      requiredLimits: { maxStorageBufferBindingSize, maxBufferSize },
+      requiredLimits: { maxStorageBufferBindingSize, maxBufferSize, maxComputeWorkgroupStorageSize },
     });
     const model = new Model(device, info);
     device.addEventListener("uncapturederror", (e) => (model.error ??= e.error.message));
@@ -36,27 +36,33 @@ export class Model {
     this.buffers = info.buffers.map(
       ([size]) => size && device.createBuffer({ size, usage: STORAGE | COPY_SRC | COPY_DST }),
     );
-    this.readback = device.createBuffer({ size: 4 * CHUNK, usage: MAP_READ | COPY_DST });
-    // Every dispatch that follows one sequence of variants has the same uniforms, so they share a sequence's slots.
-    this.slots = 0;
-    this.firstSlot = info.sequences.map((sequence) => {
-      const first = this.slots;
-      this.slots += info.variants[sequence[0]][4].length;
-      return first;
-    });
-    this.uniforms = device.createBuffer({ size: this.slots * UNIFORM_STRIDE, usage: UNIFORM | COPY_DST });
-    this.uniformData = new Uint32Array((this.slots * UNIFORM_STRIDE) / 4);
-    this.bindGroups = new Map();
+    this.readbacks = [0, 1].map(() => device.createBuffer({ size: 4 * CHUNK, usage: MAP_READ | COPY_DST }));
+    // Each program's uniforms. Its dispatches that follow one sequence of variants have the same ones, so they share
+    // that sequence's slots.
+    this.programs = {};
+    for (const [name, { plain, dispatches }] of Object.entries(info.programs)) {
+      const firstSlot = new Map();
+      let slots = 0;
+      for (const [, sequence] of dispatches) {
+        if (firstSlot.has(sequence)) continue;
+        firstSlot.set(sequence, slots);
+        slots += info.variants[info.sequences[sequence][0]][4].length;
+      }
+      const uniforms = device.createBuffer({ size: slots * UNIFORM_STRIDE, usage: UNIFORM | COPY_DST });
+      const data = new Uint32Array((slots * UNIFORM_STRIDE) / 4);
+      this.programs[name] = { plain, dispatches, firstSlot, uniforms, data, bindGroups: new Map() };
+    }
   }
 
   async #compile() {
-    this.pipelines = {};
+    this.pipelines = [];
+    this.kernelIds = new Map(Object.keys(this.info.kernels).map((name, i) => [name, i]));
     const jobs = Object.entries(this.info.kernels).flatMap(([name, sources]) =>
       sources[this.subgroups ? "subgroups" : "plain"].map(async (code, aligned) => {
         if (!code) return;
-        const entryPoint = aligned ? `${name}_aligned` : name;
+        const entryPoint = name.split("#")[0] + (aligned ? "_aligned" : "");
         const module = this.device.createShaderModule({ code: this.subgroups ? `enable subgroups;\n${code}` : code });
-        this.pipelines[entryPoint] = await this.device.createComputePipelineAsync({
+        this.pipelines[2 * this.kernelIds.get(name) + aligned] = await this.device.createComputePipelineAsync({
           layout: "auto",
           compute: { module, entryPoint },
         });
@@ -100,52 +106,53 @@ export class Model {
     if (this.error) throw new Error(this.error);
   }
 
-  #bindGroup(i, pipeline, aligned, uniforms) {
+  #bindGroup(program, i, pipeline, aligned, uniforms) {
     const key = 2 * i + aligned;
-    if (!this.bindGroups.has(key)) {
-      const [, sequence, buffers] = this.info.dispatches[i];
+    if (!program.bindGroups.has(key)) {
+      const [, sequence, buffers] = program.dispatches[i];
       const entries = buffers.map(([binding, id]) => ({ binding, resource: { buffer: this.buffers[id] } }));
       uniforms.forEach(([binding], j) => {
-        const offset = (this.firstSlot[sequence] + j) * UNIFORM_STRIDE;
-        entries.push({ binding, resource: { buffer: this.uniforms, offset, size: 16 } });
+        const offset = (program.firstSlot.get(sequence) + j) * UNIFORM_STRIDE;
+        entries.push({ binding, resource: { buffer: program.uniforms, offset, size: 16 } });
       });
       const layout = pipeline.getBindGroupLayout(0);
-      this.bindGroups.set(key, this.device.createBindGroup({ layout, entries }));
+      program.bindGroups.set(key, this.device.createBindGroup({ layout, entries }));
     }
-    return this.bindGroups.get(key);
+    return program.bindGroups.get(key);
   }
 
-  // Run the token at position t; with `sample`, also pick the next one.
-  #step(t, sample) {
-    const { sequences, variants, dispatches, prompt_dispatches } = this.info;
-    sequences.forEach((sequence, s) => {
-      variants[sequence[t]][4].forEach(([, value], j) => {
-        this.uniformData[((this.firstSlot[s] + j) * UNIFORM_STRIDE) / 4] = value;
+  // Run a program as recorded at `index`; with `sample`, also pick the next token.
+  #run(name, index, sample) {
+    const program = this.programs[name];
+    const { sequences, variants } = this.info;
+    for (const [sequence, slot] of program.firstSlot) {
+      variants[sequences[sequence][index]][4].forEach(([, value], j) => {
+        program.data[((slot + j) * UNIFORM_STRIDE) / 4] = value;
       });
-    });
-    // Queue writes and submissions run in order, so each token sees its own uniforms.
-    this.device.queue.writeBuffer(this.uniforms, 0, this.uniformData);
+    }
+    // Queue writes and submissions run in order, so each step sees its own uniforms.
+    this.device.queue.writeBuffer(program.uniforms, 0, program.data);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    for (let i = 0; i < (sample ? dispatches.length : prompt_dispatches); i++) {
-      const [kernel, sequence] = dispatches[i];
-      const [aligned, x, y, z, uniforms] = variants[sequences[sequence][t]];
-      const pipeline = this.pipelines[aligned ? `${kernel}_aligned` : kernel];
+    for (let i = 0; i < (sample ? program.dispatches.length : program.plain); i++) {
+      const [kernel, sequence] = program.dispatches[i];
+      const [aligned, x, y, z, uniforms] = variants[sequences[sequence][index]];
+      const pipeline = this.pipelines[2 * this.kernelIds.get(kernel) + aligned];
       pass.setPipeline(pipeline);
-      pass.setBindGroup(0, this.#bindGroup(i, pipeline, aligned, uniforms));
+      pass.setBindGroup(0, this.#bindGroup(program, i, pipeline, aligned, uniforms));
       pass.dispatchWorkgroups(x, y, z);
     }
     pass.end();
     this.device.queue.submit([encoder.finish()]);
   }
 
-  async #read(first, count) {
+  async #read(first, count, readback) {
     const encoder = this.device.createCommandEncoder();
-    encoder.copyBufferToBuffer(this.buffers[this.info.tokens], 4 * first, this.readback, 0, 4 * count);
+    encoder.copyBufferToBuffer(this.buffers[this.info.tokens], 4 * first, readback, 0, 4 * count);
     this.device.queue.submit([encoder.finish()]);
-    await this.readback.mapAsync(GPUMapMode.READ, 0, 4 * count);
-    const ids = [...new Int32Array(this.readback.getMappedRange(0, 4 * count))];
-    this.readback.unmap();
+    await readback.mapAsync(GPUMapMode.READ, 0, 4 * count);
+    const ids = [...new Int32Array(readback.getMappedRange(0, 4 * count))];
+    readback.unmap();
     this.#check();
     return ids;
   }
@@ -159,17 +166,40 @@ export class Model {
     if (t + prompt.length >= positions) throw new Error(`The context is full (${positions} tokens).`);
     this.device.queue.writeBuffer(this.buffers[this.info.tokens], 4 * t, new Int32Array(prompt));
     const last = t + prompt.length - 1;
-    while (t < last) this.#step(t++, false);
     const stop = Math.min(positions - 1, last + maxTokens);
-    while (t < stop) {
-      const first = t;
-      while (t < Math.min(first + CHUNK, stop)) this.#step(t++, true);
-      let ids = await this.#read(first + 1, t - first);
-      const at = ids.findIndex((id) => end.includes(id));
-      if (at >= 0) ids = ids.slice(0, at);
-      this.position = first + 1 + ids.length; // what a next prompt overwrites from
-      if (ids.length > 0) yield ids;
-      if (at >= 0) return;
+    // The prompt: whole chunks at once, from a chunk's start on; before that, token by token.
+    const { chunk } = this.info;
+    while (t < last && t % chunk !== 0) this.#run("token", t++, false);
+    // The step for the tokens up to c, from their chunk's start on.
+    const read = (c, sample) => (c < chunk ? this.#run("first", c, sample) : this.#run("later", c - chunk, sample));
+    for (; last - t >= chunk; t += chunk) read(t + chunk - 1, false);
+    let first = t < last; // the last chunk also picks the first new token
+    // Two chunks are under way at a time, so that the GPU has work while this page reads.
+    const chunks = [];
+    const send = (readback) => {
+      if (t >= stop) return;
+      if (first) read(last, true), (t = last + 1);
+      const from = first ? last : t;
+      while (!first && t < Math.min(from + CHUNK, stop)) this.#run("token", t++, true);
+      first = false;
+      const ids = this.#read(from + 1, t - from, readback);
+      ids.catch(() => {}); // reported when its turn comes, unless the caller stopped before
+      chunks.push({ from, ids, readback });
+    };
+    try {
+      this.readbacks.forEach(send);
+      while (chunks.length > 0) {
+        const { from, ids: reading, readback } = chunks.shift();
+        let ids = await reading;
+        const at = ids.findIndex((id) => end.includes(id));
+        if (at >= 0) ids = ids.slice(0, at);
+        else send(readback);
+        this.position = from + 1 + ids.length; // what a next prompt overwrites from
+        if (ids.length > 0) yield ids;
+        if (at >= 0) return;
+      }
+    } finally {
+      await Promise.allSettled(chunks.map((c) => c.ids)); // the readbacks are free again
     }
   }
 

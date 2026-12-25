@@ -33,51 +33,17 @@
 
 namespace plgpu_kernels {
 
-inline constexpr int kPrefillRows = 64;  // the prompt is padded to whole GEMM row blocks
-constexpr int prefill_rows(int tokens) { return (tokens + kPrefillRows - 1) / kPrefillRows * kPrefillRows; }
-inline constexpr int kDequantWeightsBlock = 2048;  // weights per program: one chunk of 8 per thread
-
-// What the GEMMs read W from: dequantized scratch, laid out as the source, [n, k], or as gemm_panels' panels; or the
-// stored weights themselves.
-enum class WeightLayout { rows, panels, stored };
-
-// W in format F -> precision P (q4_gemm.hpp's dequant_q4, for every format).
-template <Format F, Precision P>
-struct DequantArgs {
-    plgpu::out<precision_t<P>> wf;  // [count]
-    plgpu::in<storage_t<F>> w;
-    plgpu::in<scale_t> scales;  // q8/q4 only
-    plgpu::uniform<int> count;
-};
-
-// [n, k] -> [n, k], elementwise over the flat index. Whole programs only: a mask for the last one would slow
-// every store down on WebGPU.
-template <Format F, Precision P>
-constexpr void dequant_weights(plgpu::program<256, 8>& t, const DequantArgs<F, P>& p) {
-    t.require(p.count % kDequantWeightsBlock == 0, "count % 2048 == 0 (whole programs)");
-    auto i = t.program_id() * kDequantWeightsBlock + t.arange<kDequantWeightsBlock>();
-    t.store(p.wf, i, plgpu::cast<precision_t<P>>(dequant<F>(t, p, i, nullptr)));
-}
-
-template <Format F, Precision P>
-struct DequantPanelsArgs {
-    plgpu::out<precision_t<P>> wf;  // [count], panels of Columns
-    plgpu::in<storage_t<F>> w;
-    plgpu::in<scale_t> scales;  // q8/q4 only
-    plgpu::uniform<int> count;
-    plgpu::uniform<int> k;
-};
-
-// [n, k] -> gemm_panels' panels, Columns rows of W each. Panel element o is contiguous in the output and one row of W
-// apart in the input: writes must be the contiguous side, since scattered writes cost far more than scattered reads.
-template <Format F, Precision P, int Columns>
-constexpr void dequant_panels(plgpu::program<256, 8>& t, const DequantPanelsArgs<F, P>& p) {
-    t.require(p.count % kDequantWeightsBlock == 0, "count % 2048 == 0 (whole programs)");
-    auto o = t.program_id() * kDequantWeightsBlock + t.arange<kDequantWeightsBlock>();
-    auto line = o / Columns;  // k values of the panels before, then kk
-    auto i = (line / p.k * Columns + o % Columns) * p.k + line % p.k;
-    t.store(p.wf, o, plgpu::cast<precision_t<P>>(dequant<F>(t, p, i, nullptr)));
-}
+// Weights to floats, a cache's rows, and the rows a prompt is padded to.
+using plgpu::model::cache_rows;
+using plgpu::model::CacheRowsArgs;
+using plgpu::model::dequant_panels;
+using plgpu::model::dequant_weights;
+using plgpu::model::DequantArgs;
+using plgpu::model::DequantPanelsArgs;
+using plgpu::model::kDequantWeightsBlock;
+using plgpu::model::kPrefillRows;
+using plgpu::model::prefill_rows;
+using plgpu::model::WeightLayout;
 
 // y[c * ld_out + pos0 + s] = x[s * ld_in + col0 + c] for s < rows, c < cols: rows of x into a transposed
 // (dimension-major) cache. One thread per element.
@@ -97,22 +63,6 @@ constexpr void cache_store(plgpu::ctx& t, const CacheStoreArgsT<P>& p) {
     auto i = t.global_id();
     auto s = i / p.cols, c = i % p.cols;
     t.store(p.y, c * p.ld_out + p.pos0 + s, to_precision<P>(t.load(p.x, s * p.ld_in + p.col0 + c)));
-}
-
-// y[s * cols + c] = x[c * ld_in + s] for s < rows, c < cols: the first rows of a cache, row-major again, as flash
-// attention reads them. One thread per element, consecutive threads writing consecutive elements.
-template <Precision P>
-struct CacheRowsArgs {
-    plgpu::out<precision_t<P>> y;
-    plgpu::in<precision_t<P>> x;  // a KV cache
-    plgpu::uniform<int> cols;
-    plgpu::uniform<int> ld_in;
-};
-
-template <Precision P>
-constexpr void cache_rows(plgpu::ctx& t, const CacheRowsArgs<P>& p) {
-    auto i = t.global_id();
-    t.store(p.y, i, t.load(p.x, i % p.cols * p.ld_in + i / p.cols));
 }
 
 // act[i] = silu(gu[2i]) * gu[2i + 1]: SwiGLU over gate/up rows interleaved at load time (interleave_gate_up). Row r of
@@ -198,37 +148,11 @@ constexpr void prefill_gemm(plgpu::program<T>& t, const GemmWtArgs<P>& p) {
     }
 }
 
-// A prefill's per-backend choices, for speed:
-// - precision: of the weight scratch, the GEMMs' activation inputs and flash attention's q, k, v and output. Half
-//   (~2e-4 relative error from rounding the weights) except on WebGPU, whose emitter has no half.
-// - flash attention's queries x keys per step and threads: Metal's 32x16x128 keeps the register path (BQ = 8 x
-//   simdgroups). WebGPU's 16x16x256 gives each thread 8 of a row's 128 output columns instead of 32.
-// - the GEMMs' columns per block, k step, threads and weight layout (64 rows per block always). Metal: 32 / 32 / 64,
-//   panels: two simdgroups share each W block, and the dequantize pass, which writes W anyway, lays it out so that the
-//   block is contiguous. WebGPU: 64 / 32 / 128, a 4x8 register tile per thread. CUDA: the stored weights, which moves
-//   the fewest bytes.
-// - kv_cache: the KV caches' precision, for the decode step too.
-// - flash_probabilities: half lets CUDA's tensor cores multiply them by V.
-struct PrefillConfig {
-    Precision precision;
-    int flash_queries, flash_keys, flash_threads;
-    int gemm_columns, gemm_k_step, gemm_threads;
-    WeightLayout gemm_weights;
-    Precision kv_cache;
-    Precision flash_probabilities = Precision::f32;
-};
-inline constexpr PrefillConfig kMetalPrefill{Precision::f16, 32, 16, 128, 32, 32, 64, WeightLayout::panels,
-                                             Precision::f16};
-inline constexpr PrefillConfig kWebGpuPrefill{Precision::f32, 16, 16, 256, 64, 32, 128, WeightLayout::rows,
-                                              Precision::f32};
-// OpenCL: WebGPU's shapes (the same lowering), with half weight scratch, GEMM inputs, flash q/k/v and KV caches, which
-// OpenCL C stores with vstore_half.
-inline constexpr PrefillConfig kOpenClPrefill{Precision::f16, 16, 16, 256, 64, 32, 128, WeightLayout::rows,
-                                              Precision::f16};
-// CUDA: half like OpenCL, so that both the GEMMs and flash attention run on the tensor cores. Large GEMM blocks: fewer
-// loads and barriers per multiply.
-inline constexpr PrefillConfig kCudaPrefill{
-    Precision::f16, 16, 32, 256, 128, 32, 256, WeightLayout::stored, Precision::f16, Precision::f16};
+using PrefillConfig = plgpu::model::Tuning;
+inline constexpr PrefillConfig kMetalPrefill = plgpu::model::kTuning<plgpu::metal>;
+inline constexpr PrefillConfig kWebGpuPrefill = plgpu::model::kTuning<plgpu::wgsl>;
+inline constexpr PrefillConfig kOpenClPrefill = plgpu::model::kTuning<plgpu::opencl>;
+inline constexpr PrefillConfig kCudaPrefill = plgpu::model::kTuning<plgpu::cuda>;
 
 // The prefill's RMSNorm writes the GEMMs' inputs, in precision P.
 template <Precision P>
@@ -246,15 +170,6 @@ consteval auto attention_rope() {
         return rope_half;
     } else {
         return rope;
-    }
-}
-
-template <Format F, PrefillConfig C>
-consteval auto prefill_dequant() {
-    if constexpr (C.gemm_weights == WeightLayout::panels) {
-        return dequant_panels<F, C.precision, C.gemm_columns>;
-    } else {
-        return dequant_weights<F, C.precision>;
     }
 }
 
@@ -280,7 +195,8 @@ struct PrefillKernels {
     static constexpr Precision P = C.precision;
     using shape = S;
     static constexpr PrefillConfig config = C;
-    [[no_unique_address]] std::conditional_t<kStoredWeights<C>, NoKernel, KernelT<prefill_dequant<F, C>()>> dequant;
+    [[no_unique_address]] std::conditional_t<kStoredWeights<C>, NoKernel, KernelT<plgpu::model::dequant_for<F, C>()>>
+        dequant;
     KernelT<embed_rows<F>> embed;
     KernelT<prefill_norm<P>()> norm;
     KernelT<prefill_gemm_kernel<F, C>()> gemm;
@@ -300,7 +216,7 @@ template <template <auto> class KernelT, Format F, class S, PrefillConfig C, cla
 std::expected<PrefillKernels<KernelT, F, S, C>, std::string> load_prefill_kernels(const Device& dev) {
     constexpr Precision P = C.precision;
     return gather<PrefillKernels<KernelT, F, S, C>>(
-        load_if<!kStoredWeights<C>, prefill_dequant<F, C>()>(dev), dev.template load<embed_rows<F>>(),
+        load_if<!kStoredWeights<C>, plgpu::model::dequant_for<F, C>()>(dev), dev.template load<embed_rows<F>>(),
         dev.template load<prefill_norm<P>()>(), dev.template load<prefill_gemm_kernel<F, C>()>(),
         load_if<S::kQkNorm, qk_norm<S::kHeadDim>>(dev), dev.template load<attention_rope<C.kv_cache>()>(),
         dev.template load<attention_rope<P>()>(), dev.template load<cache_store<C.kv_cache>>(),

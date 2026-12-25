@@ -216,9 +216,49 @@ Leave out the question to have a conversation: `llm` then reads one message per 
 | `--context` | How many tokens a conversation can hold (default 4096). |
 | `--temperature` | 0 (default) always takes the likeliest token; 0.7 is usual for varied text. Also `--top-k`, `--top-p` and `--seed`. |
 
+### From its math
+
+A whole model can be written as math on tensors. The compiler decides what to compute together, what to store and in which
+kernels. This is a complete model, and the program around it:
+
+```cpp
+#include <plgpu/metal_runtime.hpp>
+#include <plgpu/model.hpp>
+using namespace plgpu::model;
+
+struct Tiny {
+    static constexpr int kLayers = 4;
+    static constexpr tensor logits(Source& from, tensor tokens) {
+        tensor table = from.weight({32000, 512}, "embed.weight");
+        tensor x = gather(table, tokens);
+        for (from.layer = 0; from.layer < from.layers; ++from.layer) {  // # in a name is the layer
+            tensor up = silu(matmul(x, from.weight({2048, 512}, "layers.#.up.weight")));
+            x = x + matmul(up, from.weight({512, 2048}, "layers.#.down.weight"));
+        }
+        return matmul(last(x), table);
+    }
+};
+
+auto device = plgpu::metal_runtime::Device::create();
+auto model = Model<Tiny, Format::q4, plgpu::metal_runtime::Device>::load(*device, read_weight, 4096);
+auto answer = model->generate(prompt, 100);
+```
+
+`read_weight(name, shape)` takes a `std::string` and a `std::vector<std::size_t>` and returns the weight's values, as a
+`std::expected<std::vector<float>, std::string>`. [`examples/llm/models.hpp`](examples/llm/models.hpp) has
+Qwen3, Llama 3.2, GPT-2 and Gemma 3, with attention and KV caches, and
+[`examples/llm/from_math.cpp`](examples/llm/from_math.cpp) is a whole program:
+
+```sh
+./build/default/llm_from_math third_party/qwen3-0.6b "Why is the sky blue?"
+```
+
+If two shapes don't fit, the build says which:
+`plgpu: matmul(x, w): x is [rows, k] and w is [n, k], with the same k. Here: [rows, 256] and [64, 512]`.
+
 ### In a browser
 
-`web_export` writes a model's WGSL, dispatches and q4 weights to a folder, and [`examples/web/`](examples/web/) runs them in
+`web_export` writes Qwen3-0.6B's WGSL, dispatches and q4 weights to a folder, and [`examples/web/`](examples/web/) runs them in
 a page, with no C++ in it:
 
 ```sh

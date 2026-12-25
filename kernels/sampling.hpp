@@ -6,6 +6,7 @@
 #include "gemv.hpp"
 #include "load.hpp"
 
+#include <plgpu/model/support.hpp>
 #include <plgpu/plgpu.hpp>
 
 #include <cstddef>
@@ -63,51 +64,13 @@ constexpr void embed_rows(plgpu::program<128, 8>& t, const EmbedRowsArgs<F>& p) 
     });
 }
 
-// Greedy argmax in two dispatches: a one-program sweep over 152K logits was a serial chain of 76 tile steps (44-54 us).
-// Ties go to the lowest index, as in a CPU argmax that keeps the first maximum. Index positions are carried as floats
-// (exact below 2^24); reductions are float max, so "lowest index" is a max of -index.
-inline constexpr int kArgmaxBlock = 4096;          // logits per program: 256 threads x 16
-inline constexpr int kArgmaxMaxBlocks = 256;       // vocabularies up to 1M; the final pass is one tile of these
-inline constexpr float kArgmaxNoIndex = -3.0e38f;  // below -index for every index
-
-struct ArgmaxBlocksArgs {
-    plgpu::out<float> best;   // [blocks]: each block's largest logit
-    plgpu::out<float> index;  // [blocks]: the lowest index holding it
-    plgpu::in<float> logits;  // [vocab]
-    plgpu::uniform<int> vocab;
-};
-
-// One program per 4096 logits.
-constexpr void argmax_blocks(plgpu::program<256>& t, const ArgmaxBlocksArgs& p) {
-    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-    auto i = t.program_id() * kArgmaxBlock + t.arange<kArgmaxBlock>();
-    auto x = t.load(p.logits, i, i < p.vocab, kNegInf);
-    auto best = plgpu::max(x);
-    auto first = -plgpu::max(plgpu::where(x == best, -plgpu::cast<float>(i), kArgmaxNoIndex));
-    t.store(p.best, t.program_id(), best);
-    t.store(p.index, t.program_id(), first);
-}
-
-struct ArgmaxArgs {
-    plgpu::out<int> tokens;  // tokens[t + 1] = argmax
-    plgpu::in<float> best;   // argmax_blocks' outputs
-    plgpu::in<float> index;
-    plgpu::uniform<int> blocks;
-    plgpu::uniform<int> t;
-};
-
-// The largest block maximum, and among the blocks holding it the lowest index. One program, one tile.
-constexpr void argmax(plgpu::program<256>& t, const ArgmaxArgs& p) {
-    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
-    t.require(p.blocks <= kArgmaxMaxBlocks, "blocks <= 256 (vocabularies up to 1M)");
-    auto b = t.arange<kArgmaxMaxBlocks>();
-    auto ok = b < p.blocks;
-    auto best = t.load(p.best, b, ok, kNegInf);
-    auto m = plgpu::named("best", plgpu::max(best));
-    auto hit = best == m;
-    auto first = -plgpu::max(plgpu::where(hit, -t.load(p.index, b, ok, 0.0f), kArgmaxNoIndex));
-    t.store(p.tokens, p.t + 1, plgpu::cast<int>(first));
-}
+// Greedy.
+using plgpu::model::argmax;
+using plgpu::model::argmax_blocks;
+using plgpu::model::ArgmaxArgs;
+using plgpu::model::ArgmaxBlocksArgs;
+using plgpu::model::kArgmaxBlock;
+using plgpu::model::kArgmaxMaxBlocks;
 
 // ---- Temperature, top-k and top-p ---------------------------------------------------------------------------------
 //

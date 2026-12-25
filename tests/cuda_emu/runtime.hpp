@@ -74,6 +74,7 @@ inline std::string read_file(const std::string& path) {
 
 class Device {
 public:
+    using Backend = plgpu::cuda;  // the language its kernels are compiled to
     using Groups = plgpu::detail::Groups;
 
     static std::expected<Device, std::string> create() {

@@ -2,14 +2,16 @@
 //
 //   web_export <model dir> <output dir>
 //
-// No C++ runs in the page. This program encodes every token position of the llm example's greedy decode loop on a
-// Device that records instead of running, and writes what it saw:
+// No C++ runs in the page. This program encodes the model's planned steps, for every token position, on a Device that
+// records instead of running, and writes what it saw:
 //   model.json  the WGSL of each kernel, and each dispatch's buffers, uniforms and grid at every position
-//   model.bin   the buffers' first contents (q4 weights and tables)
+//   model.bin   the buffers' first contents (weights and tables)
 // plgpu.js replays them. tokenizer.json is copied next to them.
 #include <plgpu/detail/runtime.hpp>
+#include <plgpu/model.hpp>
 
-#include "../llm/model.hpp"
+#include "../llm/models.hpp"
+#include "../llm/safetensors.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -17,17 +19,23 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <print>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
-namespace k = plgpu_kernels;
-using plgpu::detail::Groups;
+using namespace plgpu::model;
+
+// The model in the page, and what isn't math about it: its name, the text around a message, and the end tokens.
+using M = llm::Qwen3_06B;
+constexpr Format F = Format::q4;
+constexpr std::string_view kPage =
+    R"("name":"Qwen3-0.6B","chat":["","<|im_start|>user\n","<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"],"end":[151645,151643])";
+constexpr int kText = 4096, kChunk = 256;  // the longest conversation; a prompt's tokens per step
 
 struct Handle {  // a buffer's number, from 1: binding rejects a null handle
     std::size_t id;
@@ -48,6 +56,8 @@ struct Dispatch {
 
 class Device {
 public:
+    using Backend = plgpu::wgsl;
+    using Groups = plgpu::detail::Groups;
     struct Memory {
         std::size_t bytes;
         std::vector<unsigned char> data;  // empty: zeros
@@ -118,7 +128,12 @@ public:
                                 plgpu::compile_wgsl_aligned<K>(false), plgpu::compile_wgsl_aligned<K>(true)};
             const bool aligned = s.plain_aligned && plgpu::detail::fits_aligned<K>(args);
             d.variant = std::format("[{},{},{},{},[{}]]", int(aligned), g.x, g.y, g.z, uniforms);
-            dev_->sources.emplace(d.kernel, s);
+            // Kernels of two programs can have one name: a number after # tells them apart.
+            for (int n = 2;; ++n) {
+                const auto [it, added] = dev_->sources.emplace(d.kernel, s);
+                if (added || std::string_view(it->second.plain) == s.plain) break;
+                d.kernel = std::format("{}#{}", plgpu::kernel_name<K>(), n);
+            }
             dispatches.push_back(std::move(d));
             return {};
         }
@@ -150,62 +165,55 @@ std::string join(const auto& items, auto&& spell) {
     return out;
 }
 
-template <class S>
-int export_model(const std::string& dir, const std::filesystem::path& out_dir) {
-    constexpr auto F = k::Format::q4;
-    constexpr int kPositions = k::kDecodeMaxLen;
-    Device dev;
-    auto kernels = k::load_token_kernels<Kernel, F, S>(dev);
-    auto model = llm::load<S, F>(dev, dir, kPositions);
-    if (!model) {
-        std::println(stderr, "{}", model.error());
-        return 1;
-    }
-    auto encode = [&](int t, bool sample) {
-        auto batch = dev.batch();
-        if (auto r = k::encode_token<F>(batch, *kernels, *model, t, t, sample); !r) {
-            std::println(stderr, "position {}: {}", t, r.error());
-            std::exit(1);
-        }
-        return std::move(batch.dispatches);
-    };
+// What the page can run: the dispatches for each of `count` indices, the first `plain` of them if no token is to be
+// picked. They're the same kernels on the same buffers at every index; only their variants differ.
+struct Program {
+    std::string name;
+    int count;
+    std::function<std::vector<Dispatch>(int)> encode;
+    std::size_t plain;
+};
 
-    // The same dispatches on the same buffers at every position; only their variants differ. Layers repeat each other's
-    // sequences of variants, so each distinct variant and sequence is written once.
-    const std::vector<Dispatch> first = encode(0, true);
+// model.json and model.bin. `more`: fields for the page, as JSON.
+inline bool write(const Device& dev, const std::vector<Program>& programs, const std::string& more,
+                  const std::filesystem::path& out_dir) {
     std::map<std::string, std::size_t> variant_ids;
     std::vector<std::string> variants;
-    std::vector<std::vector<std::size_t>> steps(first.size());
-    for (int t = 0; t < kPositions; ++t) {
-        const std::vector<Dispatch> now = encode(t, true);
-        for (std::size_t i = 0; i < first.size(); ++i) {
-            if (now.size() != first.size() || now[i].kernel != first[i].kernel || now[i].buffers != first[i].buffers) {
-                std::println(stderr, "position {} dispatches differently from position 0", t);
-                return 1;
-            }
-            const auto [it, added] = variant_ids.emplace(now[i].variant, variants.size());
-            if (added) variants.push_back(now[i].variant);
-            steps[i].push_back(it->second);
-        }
-    }
     std::map<std::vector<std::size_t>, std::size_t> sequence_ids;
     std::vector<std::vector<std::size_t>> sequences;
-    std::string dispatches;
-    for (std::size_t i = 0; i < first.size(); ++i) {
-        const auto [it, added] = sequence_ids.emplace(steps[i], sequences.size());
-        if (added) sequences.push_back(steps[i]);
-        dispatches += std::format(
-            "{}[{},{},[{}]]", i == 0 ? "" : ",\n", quote(first[i].kernel), it->second,
-            join(first[i].buffers, [](const auto& b) { return std::format("[{},{}]", b.first, b.second); }));
+    std::vector<bool> used(dev.memory.size());
+    std::string text;
+    for (const Program& p : programs) {
+        const std::vector<Dispatch> first = p.encode(0);
+        std::vector<std::vector<std::size_t>> steps(first.size());
+        for (int t = 0; t < p.count; ++t) {
+            const std::vector<Dispatch> now = p.encode(t);
+            for (std::size_t i = 0; i < first.size(); ++i) {
+                if (now.size() != first.size() || now[i].kernel != first[i].kernel ||
+                    now[i].buffers != first[i].buffers) {
+                    std::println(stderr, "{}: index {} dispatches differently from index 0", p.name, t);
+                    return false;
+                }
+                const auto [it, added] = variant_ids.emplace(now[i].variant, variants.size());
+                if (added) variants.push_back(now[i].variant);
+                steps[i].push_back(it->second);
+            }
+        }
+        std::string dispatches;
+        for (std::size_t i = 0; i < first.size(); ++i) {
+            const auto [it, added] = sequence_ids.emplace(steps[i], sequences.size());
+            if (added) sequences.push_back(steps[i]);
+            for (const auto& [binding, id] : first[i].buffers) used[id] = true;
+            dispatches += std::format(
+                "{}[{},{},[{}]]", i == 0 ? "" : ",\n", quote(first[i].kernel), it->second,
+                join(first[i].buffers, [](const auto& b) { return std::format("[{},{}]", b.first, b.second); }));
+        }
+        text += std::format("{}{}:{{\"plain\":{},\"dispatches\":[{}]}}", text.empty() ? "" : ",\n", quote(p.name),
+                            p.plain, dispatches);
     }
-
     std::filesystem::create_directories(out_dir);
     std::ofstream bin(out_dir / "model.bin", std::ios::binary), json(out_dir / "model.json", std::ios::binary);
     // Each buffer: its size, and where its contents start in model.bin (-1: zeros). Equal contents are written once.
-    std::vector<bool> used(dev.memory.size());
-    for (const Dispatch& d : first) {
-        for (const auto& [binding, id] : d.buffers) used[id] = true;
-    }
     std::vector<long long> offsets(dev.memory.size(), -1);
     long long end = 0;
     std::string buffers;
@@ -231,25 +239,12 @@ int export_model(const std::string& dir, const std::filesystem::path& out_dir) {
     });
     const auto number = [](auto n) { return std::to_string(n); };
     json << std::format(
-        "{{\"name\":{},\"positions\":{},\"chat\":[{},{},{}],\"end\":[{}],\"tokens\":{},\"prompt_dispatches\":{},\n"
-        "\"kernels\":{{{}}},\n\"buffers\":[{}],\n\"dispatches\":[{}],\n\"sequences\":[{}],\n\"variants\":[{}]}}\n",
-        quote(S::kName), kPositions, quote(S::kTextStart), quote(S::kChatBefore), quote(S::kChatAfter),
-        join(S::kEnd, number), reinterpret_cast<std::size_t>(model->tokens.native_handle()) - 1,
-        encode(0, false).size(), modules, buffers, dispatches,
-        join(sequences, [&](const auto& s) { return "[" + join(s, number) + "]"; }),
+        "{{{},\n\"kernels\":{{{}}},\n\"buffers\":[{}],\n\"programs\":{{{}}},\n\"sequences\":[{}],\n\"variants\":[{}]}}\n",
+        more, modules, buffers, text, join(sequences, [&](const auto& s) { return "[" + join(s, number) + "]"; }),
         join(variants, [](const std::string& v) { return v; }));
-    json.close();
-    bin.close();
-    std::error_code copied;
-    std::filesystem::copy_file(dir + "/tokenizer.json", out_dir / "tokenizer.json",
-                               std::filesystem::copy_options::overwrite_existing, copied);
-    if (!json || !bin || copied) {
-        std::println(stderr, "writing to {} failed", out_dir.string());
-        return 1;
-    }
-    std::println("{}: {} dispatches per token, {} variants, {} MB of weights", S::kName, first.size(), variants.size(),
-                 end / 1000000);
-    return 0;
+    json.close(), bin.close();
+    std::println("{} variants, {} sequences, {} MB of weights", variants.size(), sequences.size(), end / 1000000);
+    return bool(json) && bool(bin);
 }
 
 }  // namespace
@@ -259,7 +254,55 @@ int main(int argc, char** argv) {
         std::println(stderr, "usage: web_export <model dir> <output dir>");
         return 2;
     }
-    const auto status = llm::with_model(argv[1], [&]<class S> { return export_model<S>(argv[1], argv[2]); });
-    if (!status) std::println(stderr, "{}", status.error());
-    return status.value_or(1);
+    auto die = [](const std::string& what) {
+        std::println(stderr, "web_export: {}", what);
+        std::exit(1);
+    };
+    Device dev;
+    auto file = llm::SafeTensors::open(argv[1]);
+    if (!file) die(file.error());
+    auto read = [&](const std::string& name, const auto& shape) { return file->read(name, shape); };
+    auto table = [](const std::string& name) { return M::table(name, kText); };
+    const Buffer<int> tokens = dev.buffer<int>(kText + 1);
+    Memory<F, Device> memory{kText};
+    using One = Step<M, M::kLayers, 1, plgpu::wgsl>;
+    using Many = Step<M, M::kLayers, kRows, plgpu::wgsl>;
+    auto one = PlannedStep<One, F, Device>::load(dev, read, memory, 1, tokens, table);
+    if (!one) die(one.error());
+    auto many = PlannedStep<Many, F, Device>::load(dev, read, memory, kChunk, tokens, table);
+    if (!many) die(many.error());
+    auto pick = Argmax<Device>::load(dev);
+    if (!pick) die(pick.error());
+    // `t.count` tokens so far; the last one's row gives the next token.
+    auto record = [&](const auto& step, const Tokens& t) {
+        auto batch = dev.batch();
+        if (auto r = step.encode(batch, t); !r) die(r.error());
+        if (auto r = pick->encode(batch, step.logits(), M::kVocab, tokens, t.count - 1); !r) die(r.error());
+        return std::move(batch.dispatches);
+    };
+    auto plain = [&](const auto& step, Tokens t) {  // dispatches of a step that doesn't end the text
+        ++t.count;
+        auto batch = dev.batch();
+        if (auto r = step.encode(batch, t); !r) die(r.error());
+        return batch.dispatches.size();
+    };
+    const std::vector<Program> programs{
+        {"token", kText, [&](int t) { return record(*one, {t, 1, t + 1}); }, plain(*one, {0, 1, 1})},
+        // Index c: the tokens up to c, from the start of their chunk. Later chunks' kernels also read earlier rows.
+        {"first", kChunk, [&](int c) { return record(*many, {0, prefill_rows(c + 1), c + 1}); },
+         plain(*many, {0, kChunk, kChunk})},
+        {"later", kText - kChunk,
+         [&](int i) {
+             const int c = i + kChunk, start = c / kChunk * kChunk;
+             return record(*many, {start, prefill_rows(c + 1 - start), c + 1});
+         },
+         plain(*many, {kChunk, kChunk, 2 * kChunk})}};
+    const std::filesystem::path in = argv[1], out = argv[2];
+    const std::string more = std::format("\"positions\":{},\"chunk\":{},\"tokens\":{},{}", kText, kChunk,
+                                         reinterpret_cast<std::size_t>(tokens.native_handle()) - 1, kPage);
+    if (!write(dev, programs, more, out)) die("can't write to " + out.string());
+    std::error_code error;
+    std::filesystem::copy_file(in / "tokenizer.json", out / "tokenizer.json",
+                               std::filesystem::copy_options::overwrite_existing, error);
+    if (error) die("can't copy tokenizer.json: " + error.message());
 }
